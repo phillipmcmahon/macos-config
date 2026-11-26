@@ -105,6 +105,8 @@ cask "scaleninja/tap/deltasync"
 cask "dolphin@dev"
 # Developer platform
 cask "dotnet-sdk"
+# Cloud backup tool
+cask "duplicacy-cli"
 # Client for emby media server
 cask "emby"
 # Web browser
@@ -120,6 +122,8 @@ cask "handbrake-app"
 cask "hazel"
 # Open Source m3u, m3u8 player
 cask "iptvnator"
+# Music player for Jellyfin, Navidrome and Emby servers
+cask "jellybox"
 # Blocks all Keyboard and TouchBar input
 cask "keyboardcleantool"
 # Cable-free audio router

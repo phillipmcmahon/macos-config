@@ -1,3 +1,4 @@
+setopt INTERACTIVE_COMMENTS
 
 [ -f ~/.config/.zsh_functions ] && source ~/.config/.zsh_functions
 
@@ -61,6 +62,9 @@ ssh() {
             ;;
         *.dmz.phillipmcmahon.com)
             target_profile="DMZ"
+            ;;
+        *.infrastructure.phillipmcmahon.com)
+            target_profile="Infrastructure"
             ;;
         *)
             command ssh "$@"

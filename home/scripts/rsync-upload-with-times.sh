@@ -11,14 +11,15 @@ Usage:
 Example:
   ./rsync-upload-with-times.sh \
     "$HOME/rsync-validation" \
-    'burner-test-rsync@10.77.170.80:./'
+    'datatransfer-rsync@10.77.170.80:./'
 
 Files inside SOURCE_DIRECTORY are uploaded into REMOTE_DESTINATION.
-Pass 1: ordinary rsync upload with safe temporary-file handling.
+Pass 1: rsync upload that creates every missing destination directory (--mkpath).
 Pass 2: repair modification timestamps of existing same-size files.
 
 No checksums, --delete or --inplace are used.
 The second pass is only performed if the first pass succeeds.
+Requires rsync with --mkpath support on client and server (rsync 3.2.3+).
 Run when the source and destination will not be changed concurrently.
 
 SSH: uses the client's existing SSH agent (e.g. Bitwarden).
@@ -48,12 +49,24 @@ if ! command -v rsync >/dev/null 2>&1; then
   exit 2
 fi
 
+# macOS includes an older rsync without --mkpath. Prefer a recent Homebrew
+# rsync on PATH so nested destinations work without server-side shell access.
+rsync_help=$(rsync --help 2>&1) || {
+  printf 'ERROR: Unable to check rsync options.\n' >&2
+  exit 2
+}
+if [[ "$rsync_help" != *--mkpath* ]]; then
+  printf 'ERROR: This rsync does not support --mkpath. Install a recent rsync (e.g. via Homebrew) and put it first in PATH.\n' >&2
+  exit 2
+fi
+
 # Trailing slash copies the contents of the source directory.
+# --mkpath creates missing destination parent directories inside the rrsync root.
 source_dir=${source_dir%/}/
 ssh_command='ssh -T -o BatchMode=yes'
 
 printf '\n== Stage 1 of 2: upload ==\n'
-rsync -rtv --no-perms --omit-dir-times --progress \
+rsync -rtv --mkpath --no-perms --omit-dir-times --progress \
   -e "$ssh_command" \
   -- "$source_dir" "$remote_dest"
 
@@ -66,3 +79,4 @@ rsync -rtvi --size-only --existing --no-perms --omit-dir-times \
   -- "$source_dir" "$remote_dest"
 
 printf '\nBoth stages completed successfully.\n'
+

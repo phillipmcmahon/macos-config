@@ -1,7 +1,9 @@
 1Password
 Adguard
 AdGuard VPN
+AmneziaVPN
 Amphetamine
+AniCraft
 AnyDesk
 Arpeggi
 Arq
@@ -20,6 +22,7 @@ Cyberduck
 DeckCraft
 DeltaSnap
 DeltaSync
+DesignCraft
 Deskflow
 Dia
 Dolphin
@@ -40,6 +43,7 @@ Infuse
 IPTVnator
 Jabra Direct
 Jabra Firmware Update
+JellyBox
 Jellyfin Desktop
 KeyboardCleanTool
 LightCraft
@@ -86,10 +90,12 @@ SoundCraft
 SoundSource
 Spotify
 Steam
+SUPERZSNES
 Synergy
 Tailscale
 Task Manager TMOG
 TestFlight
+TextureCraft
 Transmit
 UniFi Endpoint
 UTM
