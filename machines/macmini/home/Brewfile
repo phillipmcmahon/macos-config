@@ -23,6 +23,8 @@ brew "gh"
 brew "git"
 # GNU Privacy Guard (OpenPGP)
 brew "gnupg"
+# Open source programming language to build simple/reliable/efficient software
+brew "go"
 # Library access to GnuPG
 brew "gpgme"
 # Agent multiplexer that lives in your terminal

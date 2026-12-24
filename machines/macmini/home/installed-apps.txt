@@ -51,6 +51,7 @@ Pacifist
 Passepartout
 Plex
 Pure Paste
+Qobuz Batch
 RetroArch
 Rocket
 Safari
@@ -59,6 +60,7 @@ Shottr
 SMBMounter
 Sonos
 SoundSource
+SpotBye
 SpotiFLAC-Next
 Spotify
 SSH Config Editor
