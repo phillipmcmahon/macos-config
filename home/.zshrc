@@ -10,8 +10,10 @@ export GPG_TTY=$TTY
 # SSH auth via GnuPG agent
 # export SSH_AUTH_SOCK="$(gpgconf --list-dirs agent-ssh-socket)"
 
-# SSH auth via Bitwarden agent
-export SSH_AUTH_SOCK="$HOME/.bitwarden-ssh-agent.sock"
+# Use local Bitwarden unless connected over SSH
+if [[ -z "${SSH_CONNECTION:-}" ]]; then
+    export SSH_AUTH_SOCK="$HOME/.bitwarden-ssh-agent.sock"
+fi
 
 command -v gpgconf >/dev/null && gpgconf --launch gpg-agent
 . "/Users/phillipmcmahon/.acme.sh/acme.sh.env"

@@ -1,18 +1,21 @@
 1Password
+99passwords
 Adguard
 AdGuard VPN
 AmneziaVPN
 Amphetamine
 AniCraft
 AnyDesk
+anySCP
 Arpeggi
 Arq
 ArtCraft Launcher
 Audio Hijack
 AWDL Toggle
 Better Dock
-BitMuse
+BitSpring
 Bitwarden
+Bucketdeck
 CADCraft
 Caldera Amp
 Citrix Workspace
@@ -25,6 +28,7 @@ DeltaSync
 DesignCraft
 Deskflow
 Dia
+Dimble
 Dolphin
 DS_Store Inspector
 EffectCraft
@@ -35,6 +39,7 @@ FilmCraft
 Firefox
 Firewalla
 ForkLift
+Ghostty
 Google Chrome
 GridCraft
 HandBrake
@@ -45,6 +50,7 @@ Jabra Direct
 Jabra Firmware Update
 JellyBox
 Jellyfin Desktop
+Jiggler
 KeyboardCleanTool
 LightCraft
 Loopback
@@ -66,6 +72,7 @@ Mp3tag
 Mullvad VPN
 Music Assistant
 NaviBeat
+NoteCraft
 NX2Apple
 OneDrive
 OpenAudible
@@ -76,11 +83,12 @@ PdfCraft
 Peel
 Petrichor
 PhotoCraft
-Pine Player
 Plex
 Plexamp
 PPPlayer
 Pure Paste
+Qobuz
+Qobuz Batch
 Raspberry Pi Imager
 Rivulet
 Safari
@@ -90,8 +98,10 @@ SoundCraft
 SoundSource
 Spotify
 Steam
+StencilCraft
 SUPERZSNES
 Synergy
+Synergy 4 Dragon Beta
 Tailscale
 Task Manager TMOG
 TestFlight
@@ -107,6 +117,7 @@ WiFiman Desktop
 Windows App
 WordCraft
 Xcode
+YM Pro
 Yumibun
 zoom.us
 ZoomVDI
