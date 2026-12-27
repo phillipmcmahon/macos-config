@@ -5,8 +5,8 @@
 #
 # With no arguments, preview changes using file sizes. Only --apply may
 # change the mirror, including deleting destination-only and excluded items.
-# On macOS, rsync performs the copy. On DSM, rsync plans the changes and
-# Btrfs reflinks share file data until either copy is modified.
+# On macOS, rsync handles previews and copies. On DSM, protected reads
+# preserve access times in previews. Live runs use rsync and Btrfs reflinks.
 #
 # --verify-timestamps checks the DSM destination independently. Keep it
 # ahead of sync setup so even a clean check produces no progress or logs.
@@ -34,7 +34,7 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.1"
+readonly SCRIPT_VERSION="1.2"
 readonly started_at=$SECONDS
 
 configure_platform() {
@@ -71,7 +71,7 @@ Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
   --apply      Sync, delete destination-only items, then set timestamps.
   --size-only  Skip files with matching sizes (default).
   --checksum   Compare file contents to detect same-size changes.
-  --verbose    Also print individual paths and full rsync statistics.
+  --verbose    Also print individual paths and comparison statistics.
   --version    Print the script version and exit.
   --help       Show this help.
 
@@ -83,7 +83,7 @@ Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
 Source       $source_volume/
 Destination  $destination/
 
-Terminal progress updates in place once a second while rsync is active.
+Terminal progress updates in place during the comparison.
 The latest successful preview and live run have separate change lists.
   ~/$cache_dir/sync-q2.last-dry-run.log
   ~/$cache_dir/sync-q2.last-apply.log
@@ -93,8 +93,9 @@ of excluded items inside audio/ on --apply, including audio/exclude/.
 After each successful apply, set access and modification times on audio/
 itself and all its regular files and directories, even if unchanged.
 The local time is 4 November 1977 at 04:12:17. Skip this step on exFAT.
-Previews never run touch. Reads may still update access times, especially
-for directories. Symlinks are skipped. Multiply linked files block retiming.
+Previews never run touch. On macOS, reads may update access times.
+On Synology, previews preserve file and directory access times on both
+shares. Symlinks are skipped. Multiply linked files block retiming.
 Both platforms refuse an apply with no eligible source files.
 
 Both methods ignore modification times and include unchanged files in
@@ -111,9 +112,12 @@ EOF
     if [[ "$platform" == Linux ]]; then
         cat <<'EOF'
 
-On Synology, the script starts /opt/bin/bash automatically. Syncing needs
-rsync and GNU cp, mv and stat. Both shares must exist on the same
-Btrfs volume. The sync skips @eaDir directories and the root
+On Synology, the script starts /opt/bin/bash automatically. Previews use
+Python 3 and O_NOATIME, including for SHA-256 comparisons of same-size
+files with --checksum. The account must be able to open each directory
+and each file read with O_NOATIME. If access is denied the preview stops.
+Live syncs use rsync and GNU cp, mv and stat. Both shares must exist on
+the same Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
 changed files with cp --reflink=always and rechecks planned deletions
 before removing only those paths. A preview cannot test clone support.
@@ -328,67 +332,222 @@ recheck_volumes() {
     [[ "$source_id:$q2_id:$mount_ids" == "$original_ids" ]] || fail "A volume changed before the sync."
 }
 
-# An ordinary directory walk can update the very access times we check.
-# Only the standalone NAS check needs Python. Never fall back to find.
-verify_timestamps() {
-    [[ "$platform" == Linux ]] || fail "Run --verify-timestamps on the Synology NAS. The exFAT card cannot store 1977."
-    check_volumes
-    [[ -d "$destination" ]] || fail "Missing audio directory: $destination"
-    python_bin=$(type -P python3) || fail "Python 3 is required for --verify-timestamps."
-    exec "$python_bin" -I -B - "$destination" "$FIXED_TOUCH_TIME" <<'PY'
+# Linux rsync --open-noatime protects files but its directory listings
+# can still change atime. Use protected descriptors for both trees, never
+# a normal walk followed by a timestamp repair.
+nas_read_only() {
+    "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" <<'PYTHON'
+import hashlib
 import os
+import re
 import stat
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime
 
-root, stamp = sys.argv[1:]
+source, destination, mode, comparison, stamp = sys.argv[1:]
+verify = mode == "--verify-timestamps"
+checksum = comparison == "--checksum"
 if not hasattr(os, "O_NOATIME"):
-    print("ERROR  This Python build lacks O_NOATIME. Cannot safely check access times.", file=sys.stderr)
+    print("ERROR  Python lacks O_NOATIME. Cannot guarantee unchanged access times.", file=sys.stderr)
     sys.exit(2)
 
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
+
+def metadata(fd, name):
+    return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
-def entries(path, name, parent=None):
-    # Open each child relative to its parent so links cannot redirect the walk.
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def protected(parent, name, path, info):
+    # None represents a missing destination subtree. Never create it.
+    if info is None:
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME
+    if stat.S_ISDIR(info.st_mode):
+        flags |= os.O_DIRECTORY
+    elif stat.S_ISREG(info.st_mode):
+        flags |= os.O_NONBLOCK
+    else:
+        raise OSError(f"Expected a directory or a regular file at {path!r}")
     try:
         fd = os.open(name, flags, dir_fd=parent)
     except PermissionError as exc:
-        raise PermissionError(f"Cannot inspect {path!r} with O_NOATIME. Run as the directory owner.") from exc
+        raise PermissionError(f"Cannot open {path!r} with O_NOATIME. "
+                              "Check ownership and read permissions.") from exc
     try:
-        # Yield each directory itself, including audio/ and empty directories.
-        # Stat regular files without opening them or reading any audio data.
-        yield path, os.fstat(fd)
-        for child in sorted(os.listdir(fd)):
-            full = os.path.join(path, child)
-            info = os.stat(child, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                yield from entries(full, child, fd)
-            elif stat.S_ISREG(info.st_mode):
-                yield full, info
+        if signature(os.fstat(fd)) != signature(info):
+            raise OSError(f"Entry changed before reading {path!r}")
+        yield fd
+        if signature(os.fstat(fd)) != signature(info):
+            raise OSError(f"Entry changed while reading {path!r}")
     finally:
         os.close(fd)
 
 
-try:
-    # Interpret the same local wall clock time as touch -t, to the nanosecond.
+def verify_tree(fd, path):
+    yield path, os.fstat(fd)
+    for name in sorted(os.listdir(fd)):
+        child = os.path.join(path, name)
+        info = metadata(fd, name)
+        if stat.S_ISDIR(info.st_mode):
+            with protected(fd, name, child, info) as subdir:
+                yield from verify_tree(subdir, child)
+        elif stat.S_ISREG(info.st_mode):
+            yield child, info
+
+
+def verify_times(fd):
     target = int(datetime.strptime(stamp, "%Y%m%d%H%M.%S").timestamp()) * 10**9
     mismatched = False
-    for path, info in entries(root, root):
+    for path, info in verify_tree(fd, destination):
         bad = []
         if info.st_atime_ns != target:
             bad.append("atime")
         if info.st_mtime_ns != target:
             bad.append("mtime")
         if bad:
-            # Escape embedded newlines so each item occupies one output line.
             print(f"{path!r}  {', '.join(bad)}")
             mismatched = True
+    return int(mismatched)
+
+
+# Use the same item codes as the Bash progress and change-list reader.
+# Escape control bytes and ambiguous backslashes exactly once.
+escapes = re.compile(rb"[\x01-\x08\x0a-\x1f]|\\(?=#[0-9]{3})")
+
+
+def escaped(path):
+    return escapes.sub(lambda m: b"\\#%03o" % m[0][0], os.fsencode(path))
+
+
+def item(code, path, length=0):
+    sys.stdout.buffer.write(b"@%s|%d|%s\n" % (code, length, escaped(path)))
+
+
+def digest(parent, name, path, info, offset):
+    result = hashlib.sha256()
+    with protected(parent, name, path, info) as fd:
+        done = 0
+        last = time.monotonic()
+        while True:
+            block = os.read(fd, 1024 * 1024)
+            if not block:
+                break
+            result.update(block)
+            done += len(block)
+            now = time.monotonic()
+            if now - last >= 0.5:
+                # Both reads together represent one file's worth of work.
+                print("Q2_PARTIAL", (offset + done) // 2)
+                last = now
+        if done != info.st_size:
+            raise OSError(f"Short read of {path!r}")
+    return result.digest()
+
+
+def needs_copy(src, dst, name, path, left, right):
+    if right is None or left.st_size != right.st_size:
+        return True
+    if not checksum:
+        return False
+    a = digest(src, name, os.path.join(source, path), left, 0)
+    b = digest(dst, name, os.path.join(destination, path), right, left.st_size)
+    return a != b
+
+
+def extra(parent, name, path, info):
+    # Only enumerate destination-only directories. Links are leaf entries.
+    count = 1
+    if stat.S_ISDIR(info.st_mode):
+        with protected(parent, name, os.path.join(destination, path), info) as fd:
+            for child in sorted(os.listdir(fd)):
+                count += extra(fd, child, os.path.join(path, child), metadata(fd, child))
+        path += "/"
+    item(b"*deleting", path)
+    return count
+
+
+class Preview:
+    files = skipped = copies = deletions = size = copy_bytes = 0
+    dirs = 1  # The source root counts even when audio/ does not exist yet.
+
+    def walk(self, src, dst, prefix=""):
+        pending = set(os.listdir(dst)) if dst is not None else set()
+        for name in sorted(os.listdir(src)):
+            path = os.path.join(prefix, name)
+            left = metadata(src, name)
+            directory = stat.S_ISDIR(left.st_mode)
+            if directory and (name == "@eaDir" or
+                              (not prefix and name in ("exclude", "#snapshot", "#recycle"))):
+                continue
+            right = metadata(dst, name) if name in pending else None
+            pending.discard(name)
+            if not directory and not stat.S_ISREG(left.st_mode):
+                self.skipped += 1
+                sys.stdout.buffer.write(b'skipping non-regular file "' + escaped(path) + b'"\n')
+                continue
+            if right is not None and stat.S_IFMT(left.st_mode) != stat.S_IFMT(right.st_mode):
+                raise OSError(f"File type conflict at {os.path.join(destination, path)!r}")
+            if directory:
+                self.dirs += 1
+                if right is None:
+                    item(b"cd", path + "/")
+                with protected(src, name, os.path.join(source, path), left) as sub_src:
+                    with protected(dst, name, os.path.join(destination, path), right) as sub_dst:
+                        self.walk(sub_src, sub_dst, path)
+            else:
+                self.files += 1
+                self.size += left.st_size
+                changed = needs_copy(src, dst, name, path, left, right)
+                if changed:
+                    self.copies += 1
+                    self.copy_bytes += left.st_size
+                item(b">f" if changed else b".f", path, left.st_size)
+        for name in sorted(pending):
+            self.deletions += extra(dst, name, os.path.join(prefix, name), metadata(dst, name))
+
+    def stats(self):
+        total = self.files + self.dirs + self.skipped
+        print(f"Number of files: {total} (reg: {self.files}, dir: {self.dirs}, skipped: {self.skipped})")
+        print(f"Number of deleted files: {self.deletions}")
+        print(f"Number of regular files transferred: {self.copies}")
+        print(f"Total regular file size: {self.size} bytes")
+        print(f"Total transferred file size: {self.copy_bytes} bytes (DRY RUN)")
+
+
+def run():
+    try:
+        dest_info = os.lstat(destination)
+    except FileNotFoundError:
+        if verify:
+            raise
+        dest_info = None
+    if dest_info and not stat.S_ISDIR(dest_info.st_mode):
+        raise OSError(f"Expected an audio directory at {destination!r}")
+    with protected(None, destination, destination, dest_info) as dst:
+        if verify:
+            return verify_times(dst)
+        preview = Preview()
+        with protected(None, source, source, os.lstat(source)) as src:
+            preview.walk(src, dst)
+    preview.stats()
+    return 0
+
+
+try:
+    sys.exit(run())
 except (OSError, ValueError, OverflowError, RecursionError) as exc:
-    print(f"ERROR  Timestamp verification incomplete. {exc}", file=sys.stderr)
+    label = "Timestamp verification" if verify else "NAS preview"
+    print(f"ERROR  {label} incomplete. {exc}", file=sys.stderr)
     sys.exit(2)
-sys.exit(1 if mismatched else 0)
-PY
+PYTHON
 }
 
 configure_timestamps() {
@@ -425,7 +584,9 @@ setup_run() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    if [[ "$mode" != --apply ]]; then
+    if (( nas_preview )); then
+        printf 'DRY RUN  Protected NAS preview. File and directory access times are preserved.\n'
+    elif [[ "$mode" != --apply ]]; then
         printf 'DRY RUN  No copies, deletions or timestamp writes. Reads may update access times.\n'
     elif [[ "$platform" == Linux ]]; then
         work_dir=$(mktemp -d /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private plan directory."
@@ -686,7 +847,7 @@ show_progress() {
     local done_units=$checked target=$total scan_units=$scanned scan_target=$entries
     local pair="$checked/$total" detail="$checked/$total files" over="$checked files (previously $total)"
     if [[ "$comparison" == --checksum ]]; then
-        done_units=$checked_bytes
+        done_units=$((checked_bytes + partial_bytes))
         target=$total_bytes
         scan_units=$scanned_bytes
         scan_target=$total_bytes
@@ -780,20 +941,16 @@ configure_rsync() {
 # into the final log only after that exact directory entry was removed.
 record_change() {
     local action=$1 name=$2 length=$3 relative parent identity
-    if [[ "$platform" == Linux ]]; then
+    if [[ -n "$work_dir" ]]; then
         case "$action" in
             COPY|MKDIR)
                 check_change "$name" preflight
-                if [[ -n "$work_dir" ]]; then
-                    printf '%s|%s\n' "$length" "$name" >&5 || fail "Cannot write the clone plan."
-                fi
+                printf '%s|%s\n' "$length" "$name" >&5 || fail "Cannot write the clone plan."
                 ;;
             DELETE)
-                if [[ -n "$work_dir" ]]; then
-                    deletion_identity "$name"
-                    printf '%s|%s\n' "$identity" "$name" >&6 || fail "Cannot write the deletion plan."
-                    return
-                fi
+                deletion_identity "$name"
+                printf '%s|%s\n' "$identity" "$name" >&6 || fail "Cannot write the deletion plan."
+                return
                 ;;
         esac
     fi
@@ -820,6 +977,7 @@ read_item() {
             ;;
         '@>f'*|'@<f'*|'@.f'*)
             valid_bytes "$length" || fail "Invalid length for $line"
+            partial_bytes=0
             checked=$((checked + 1))
             checked_bytes=$((checked_bytes + length))
             if [[ "$code" == '@.f'* ]]; then return; fi
@@ -840,7 +998,7 @@ refresh_progress() {
         last=$SECONDS
         return
     fi
-    if [[ "$comparison" == --checksum ]]; then progress=$checked_bytes; fi
+    if [[ "$comparison" == --checksum ]]; then progress=$((checked_bytes + partial_bytes)); fi
     milestone=$((progress * 10 / (target ? target : 1)))
     if (( (milestone > step && milestone < 10) ||
           (!eta_logged && progress > 0 && progress < target && SECONDS - first_check >= 2) )); then
@@ -855,7 +1013,7 @@ refresh_progress() {
 sync_output() {
     local line info length checked=0 scanned=0 finished=0 last step=0
     local print_line channel report='' scan_started=$SECONDS eta_logged=0
-    local first_check=-1 scanned_bytes=0 checked_bytes=0 target=$total
+    local first_check=-1 scanned_bytes=0 checked_bytes=0 partial_bytes=0 target=$total
     local planned=0 expected=unknown deletes=0 reported_deletes=unknown
     if [[ "$comparison" == --checksum ]]; then target=$total_bytes; fi
     show_progress
@@ -865,6 +1023,14 @@ sync_output() {
         channel=3
         case "$line" in
             $'\001') ;;
+            'Q2_PARTIAL '*)
+                # A DSM checksum preview can report work within a large file.
+                if (( nas_preview )); then
+                    partial_bytes=${line#Q2_PARTIAL }
+                    valid_bytes "$partial_bytes" || fail "Invalid preview byte count."
+                    first_check=$scan_started
+                fi
+                ;;
             '[sender] make_file('*) scanned=$((scanned + 1)) ;;
             '[sender] i='*)
                 info=${line##* mode=}
@@ -921,12 +1087,20 @@ sync_output() {
         "$planned" "$expected" "$deletes" "$reported_deletes" "$report"
 }
 
+# Reuse one progress, reporting and cache pipeline for both backends.
+comparison_events() {
+    if (( nas_preview )); then
+        nas_read_only
+    else
+        "$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1
+    fi
+}
+
 # Keep the reader next to the summary writer. Check completeness only
 # after the pipeline succeeds so a failed rsync retains its exit status.
 compare_library() {
     local result report planned reported_deletes
-    result=$("$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1 |
-        progress_events | sync_output)
+    result=$(comparison_events | progress_events | sync_output)
     read -r checked scanned checked_bytes planned expected deletes reported_deletes report <<< "$result"
     if [[ "$reported_deletes" != unknown && "$reported_deletes" != "$deletes" ]]; then
         fail "The rsync deletion list is incomplete."
@@ -1181,7 +1355,7 @@ run_comparison() {
 }
 
 finish_sync() {
-    local finished=1 files_word=files items_word=items scanned_bytes=$total_bytes
+    local finished=1 files_word=files items_word=items scanned_bytes=$total_bytes partial_bytes=0
     show_progress
     if [[ "$expected" == 1 ]]; then files_word='file'; fi
     if [[ "$deletes" == 1 ]]; then items_word=item; fi
@@ -1197,15 +1371,25 @@ finish_sync() {
 main() {
     configure_platform
     parse_options "$@"
+    nas_preview=0
     if [[ "$mode" == --verify-timestamps ]]; then
-        verify_timestamps
+        [[ "$platform" == Linux ]] || fail "Run --verify-timestamps on the Synology NAS. The exFAT card cannot store 1977."
+        check_volumes
+        [[ -d "$destination" ]] || fail "Missing audio directory: $destination"
+        python_bin=$(type -P python3) || fail "Python 3 is required for --verify-timestamps."
+        nas_read_only
         return
     fi
 
     check_volumes
     original_ids="$source_id:$q2_id:$mount_ids"
     configure_timestamps
-    configure_rsync
+    if [[ "$platform" == Linux && "$mode" != --apply ]]; then
+        nas_preview=1
+        python_bin=$(type -P python3) || fail "Python 3 is required for a NAS preview that preserves access times."
+    else
+        configure_rsync
+    fi
     setup_run
     setup_terminal
     load_totals
