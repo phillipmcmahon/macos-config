@@ -23,16 +23,22 @@ readonly destination="$q2_volume/audio"
 
 usage() {
     cat <<EOF
-Usage: ${0##*/} [--dry-run | --apply] [--size-only | --checksum]
+Usage: ${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
 
   --dry-run    Preview copies and deletions (default).
   --apply      Copy new or changed files and delete destination-only items.
   --size-only  Skip files with matching sizes (default).
   --checksum   Compare file contents to detect same-size changes.
+  --verbose    Also print individual paths and full rsync statistics.
   --help       Show this help.
 
 Source       $source_volume/
 Destination  $destination/
+
+Terminal progress updates in place once a second while rsync is active.
+The latest successful preview and live run have separate change lists.
+  ~/$cache_dir/sync-q2.last-dry-run.log
+  ~/$cache_dir/sync-q2.last-apply.log
 
 The top-level exclude/ directory is skipped and protected from deletion.
 Both methods ignore modification times and include unchanged files in
@@ -72,8 +78,12 @@ fi
 
 mode=
 comparison=
+verbose=0
 for option in "$@"; do
     case "$option" in
+        --verbose|-v)
+            verbose=1
+            ;;
         --dry-run|--apply)
             if [[ -n "$mode" ]]; then
                 printf 'Cannot use %s after %s. Choose one run mode.\n' "$option" "$mode" >&2
@@ -205,10 +215,16 @@ fi
 options=(-rvh "$comparison" --delete "${filters[@]}" --stats)
 plan=''
 clone_tmp=''
+log_tmp=''
+log_path=''
 cleanup() {
     if [[ -n "$clone_tmp" ]]; then rm -f -- "$clone_tmp"; fi
     if [[ -n "$plan" ]]; then rm -f -- "$plan"; fi
+    if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; fi
 }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 if [[ "$mode" != --apply ]]; then
     options+=(--dry-run)
     printf 'DRY RUN  No source or destination files will be changed.\n'
@@ -216,9 +232,6 @@ elif [[ "$platform" == Linux ]]; then
     # Only the planner uses --checksum. A later deletion pass never copies data.
     options+=(--dry-run)
     plan=$(mktemp /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private change list."
-    trap cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
     printf 'APPLY  Planning with rsync, then cloning changed files before deletions.\n'
 else
     printf 'APPLY  Copying files and deleting destination-only items.\n'
@@ -237,11 +250,23 @@ terminal=0
 columns=150
 if [[ -t 2 ]]; then
     terminal=1
+    columns=80
     if dimensions=$(stty size <&2 2>/dev/null); then
         width=${dimensions##* }
         if [[ "$width" =~ ^[1-9][0-9]*$ ]]; then columns=$width; fi
     fi
 fi
+
+# Write the replacement text before erasing the tail. Clearing first can
+# leave a visibly blank line between writes over an SSH connection.
+status_line() {
+    if (( terminal )); then
+        printf '\r%s\033[K' "$1" >&2
+        if (( ${2:-0} )); then printf '\n' >&2; fi
+    else
+        printf '%s\n' "$1" >&2
+    fi
+}
 
 # A large file can keep rsync quiet for minutes. Add a timer event on idle
 # terminals without interrupting a partial line in the macOS Bash 3.2 reader.
@@ -328,6 +353,31 @@ save_totals() {
     fi
 }
 
+# Keep the reviewable path list separate from rsync's private clone plan.
+# A failed run cannot replace either of the last successful reports.
+start_report() {
+    local kind=dry-run
+    if [[ "$mode" == --apply ]]; then kind=apply; fi
+    [[ -n "$count_cache" ]] || return 1
+    log_path="${count_cache%/*}/sync-q2.last-$kind.log"
+    [[ ! -L "$log_path" && ( ! -e "$log_path" || -f "$log_path" ) ]] || return 1
+    mkdir -p "${log_path%/*}" || return 1
+    log_tmp=$(mktemp "$log_path.XXXXXX") || return 1
+    printf '%s  %s  %s\nSource       %s/\nDestination  %s/\n\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$kind" "$comparison" "$source_volume" "$destination" > "$log_tmp"
+}
+
+finish_report() {
+    [[ -n "$log_tmp" ]] || return 0
+    if printf '\nFiles to copy or replace  %s\nItems to delete           %s\n' "$expected" "$deletes" >> "$log_tmp" &&
+       mv -f "$log_tmp" "$log_path"; then
+        log_tmp=''
+        printf 'Change list  %s\n' "$log_path"
+    else
+        printf 'Warning: could not save the change list.\n' >&2
+    fi
+}
+
 # Number of files includes directories. Use the separate regular-file count
 # when available. Older versions only give the total, so use the file events.
 actual_counts() {
@@ -397,9 +447,40 @@ estimate_time() {
     format_duration eta "$(((seconds * left + done_units - 1) / done_units))"
 }
 
+# Keep the bar at a fixed column. On a narrow SSH screen, drop secondary
+# details before shortening the bar or losing the elapsed time and ETA.
+draw_bar() {
+    local label=$1 short=$2 percent=$3 detail=$4 pair=$5 timing=$6 extra=$7 final=$8
+    local bar='####################' space='--------------------' filled value text width
+    if (( percent < 0 )); then
+        value='   ...'
+        filled=0
+    else
+        printf -v value '%3d.%d%%' "$((percent / 10))" "$((percent % 10))"
+        filled=$((percent / 50))
+    fi
+    width=$((columns - ${#timing} - 3))
+    if (( width > 90 )); then width=90; fi
+    text="$label [${bar:0:filled}${space:filled}] $value  $detail"
+    if (( ${#text} > width )); then
+        filled=$((filled / 2))
+        text="$short [${bar:0:filled}${space:filled:10-filled}] $value  $pair"
+    fi
+    if (( ${#text} > width )); then text="${text%  "$pair"}"; fi
+    if (( ${#text} > width )); then text="$short $value"; fi
+    if (( ${#text} > width )); then
+        timing=${timing#Elapsed }
+        width=$((columns - ${#timing} - 3))
+    fi
+    if (( ${#text} > width )); then text=$value; fi
+    if [[ -n "$extra" ]] && (( ${#text} + ${#extra} + 3 <= width )); then text="$text   $extra"; fi
+    if (( width < 1 )); then width=1; fi
+    if (( terminal )); then printf -v text '%-*s' "$width" "$text"; fi
+    status_line "$text  $timing" "$final"
+}
+
 show_progress() {
-    local now=$SECONDS percent=0 scan='' filled elapsed eta='--:--:--'
-    local bar='####################' space='--------------------' text timing eta_label=ETA
+    local now=$SECONDS percent=0 scan='' elapsed eta='--:--:--' eta_label=ETA
     local done_units=$checked target=$total scan_units=$scanned scan_target=$entries
     local pair="$checked/$total" detail="$checked/$total files" over="$checked files (previously $total)"
     if [[ "$comparison" == --checksum ]]; then
@@ -409,7 +490,7 @@ show_progress() {
         scan_target=$total_bytes
         if (( ! finished && scan_units >= scan_target )); then
             byte_pair 0 "$scan_units"
-            scan="NAS ${pair#*/}   "
+            scan="NAS ${pair#*/}"
         fi
         byte_pair "$done_units" "$target"
         detail="$pair  $detail"
@@ -428,60 +509,51 @@ show_progress() {
 
     if (( scanned )); then
         if (( finished )); then
-            scan='NAS scan 100%   '
+            scan='NAS scan 100%'
         elif (( scan_units < scan_target )); then
-            scan="NAS scan ~$((scan_units * 100 / scan_target))%   "
+            scan="NAS scan ~$((scan_units * 100 / scan_target))%"
         elif [[ "$comparison" != --checksum ]]; then
-            scan="NAS $scanned entries   "
+            scan="NAS $scanned entries"
         fi
     fi
 
-    # Allow for growth beyond the cached total. Only success means 100%.
-    timing="Elapsed $elapsed  $eta_label $eta"
-    if (( ! finished && done_units >= target )); then
-        text="${scan}Q2 check $over"
-        if (( ${#text} + ${#timing} + 2 >= columns )); then text="Q2 $pair"; fi
-    else
-        if (( finished )); then
-            percent=1000
+    # When the NAS is the only active phase, show its byte or entry
+    # progress even if the terminal is too narrow for two sets of figures.
+    if (( terminal && ! finished && done_units == 0 && scan_units > 0 && scan_units < scan_target )); then
+        if [[ "$comparison" == --checksum ]]; then
+            byte_pair "$scan_units" "$scan_target"
         else
-            percent=$((done_units * 1000 / target))
+            pair="$scan_units/$scan_target"
         fi
-        filled=$((percent / 50))
-        printf -v text '%sQ2 check [%s%s] %3d.%d%%  %s' "$scan" \
-            "${bar:0:filled}" "${space:filled}" "$((percent / 10))" "$((percent % 10))" "$detail"
-        # Drop the secondary file count before dropping the byte totals.
-        if (( ${#text} + ${#timing} + 2 >= columns )); then
-            filled=$((percent / 100))
-            printf -v text '%sQ2 [%s%s] %d.%d%% %s' "${scan/ scan/}" \
-                "${bar:0:filled}" "${space:filled:10-filled}" "$((percent / 10))" "$((percent % 10))" "$pair"
-        fi
-        if (( ${#text} + ${#timing} + 2 >= columns )); then
-            text="Q2 $((percent / 10)).$((percent % 10))% $pair"
-            if (( ! finished && done_units == 0 && scan_units > 0 && scan_units < scan_target )); then
-                text="NAS ~$((scan_units * 100 / scan_target))%   Q2 0.0%"
-            fi
-        fi
-        if (( ${#text} + ${#timing} + 2 >= columns )); then
-            text="Q2 $((percent / 10)).$((percent % 10))%"
-        fi
+        draw_bar 'NAS scan' NAS "$((scan_units * 1000 / scan_target))" "$pair" "$pair" \
+            "Elapsed $elapsed  ETA $eta" '' 0
+        return
     fi
-    if (( terminal )); then printf '\r\033[K' >&2; fi
-    printf '%s  %s' "$text" "$timing" >&2
-    if (( ! terminal || finished )); then printf '\n' >&2; fi
+    if (( finished )); then
+        percent=1000
+    elif (( done_units >= target )); then
+        # A stale cache is never grounds to claim success.
+        percent=-1
+        detail=$over
+    else
+        percent=$((done_units * 1000 / target))
+    fi
+    draw_bar 'Q2 check' Q2 "$percent" "$detail" "$pair" "Elapsed $elapsed  $eta_label $eta" "$scan" "$finished"
 }
 
 sync_output() {
     local line checked=0 scanned=0 finished=0 last=-1 step=0 milestone
-    local print_line channel report='' last_checked=0 scan_started=$SECONDS eta_logged=0
+    local print_line channel report='' scan_started=$SECONDS eta_logged=0 action
     local first_check=-1 scanned_bytes=0 checked_bytes=0 scan_files=0 sized=0
     local id length info current_size='' file_size progress=0 target=$total
     local planned=0 expected=unknown deletes=0
     local -a sizes
     if [[ "$comparison" == --checksum ]]; then target=$total_bytes; fi
     show_progress
+    last=$SECONDS
     while IFS= read -r line; do
         print_line=0
+        action=''
         file_size=
         channel=3
         case "$line" in
@@ -521,8 +593,9 @@ sync_output() {
             '@.d'*) continue ;;
             '@del.|'*|'@*deleting'*)
                 deletes=$((deletes + 1))
-                line="deleting ${line#*|*|}"
-                print_line=1
+                line=${line#*|*|}
+                action=DELETE
+                print_line=$verbose
                 ;;
             '@send|'*|'@recv|'*|'@>f'*|'@<f'*|'@cd'*|'@.f'*)
                 # %l is the exact source length. Leave any | in the name alone.
@@ -530,14 +603,20 @@ sync_output() {
                 line=${line#*|}
                 length=${line%%|*}
                 line=${line#*|}
-                if [[ -n "$plan" && "$print_line" == 1 && "$line" != ./ ]]; then
-                    valid_bytes "$length" || fail "Invalid size in the rsync change list."
-                    printf '%s|%s\n' "$length" "$line" >> "$plan" || fail "Cannot save the change list."
+                if [[ "$print_line" == 1 && "$line" != ./ ]]; then
+                    if [[ -n "$plan" ]]; then
+                        valid_bytes "$length" || fail "Invalid size in the rsync change list."
+                        printf '%s|%s\n' "$length" "$line" >> "$plan" || fail "Cannot save the change list."
+                    fi
                     if [[ "$line" != */ ]]; then planned=$((planned + 1)); fi
                 fi
                 if [[ "$line" != */ ]]; then
                     checked=$((checked + 1))
                     if valid_bytes "$length"; then file_size=$length; fi
+                fi
+                if (( print_line )); then
+                    if [[ "$line" == */ ]]; then action=MKDIR; else action=COPY; fi
+                    print_line=$verbose
                 fi
                 ;;
             *' is uptodate'|*' is up to date')
@@ -556,7 +635,12 @@ sync_output() {
                 if ! valid_count "$expected"; then expected=unknown; fi
                 print_line=1
                 ;;
-            'rsync:'*|'rsync error:'*|'rsync warning:'*|'skipping non-regular file '*)
+            'skipping non-regular file '*)
+                action=SKIP
+                print_line=$verbose
+                ;;
+            'created directory '*|'sending file list'*) print_line=$verbose ;;
+            'rsync:'*|'rsync error:'*|'rsync warning:'*)
                 print_line=1
                 channel=2
                 ;;
@@ -565,24 +649,26 @@ sync_output() {
                 if (( ! finished )) && [[ -n "$line" ]]; then channel=2; fi
                 ;;
         esac
+        if [[ -n "$action" ]]; then
+            printf '%s\t%s\n' "$action" "$line" >&4 || fail "Cannot write the change list."
+            if [[ "$action" == DELETE ]]; then line="deleting $line"; fi
+        fi
         if [[ -n "$file_size" ]]; then
             checked_bytes=$((checked_bytes + file_size))
             sized=$((sized + 1))
         fi
         if (( checked > 0 && first_check < 0 )); then first_check=$scan_started; fi
-        if (( print_line )); then
-            if (( terminal && ! finished )); then printf '\r\033[K' >&2; fi
+        if (( print_line && (verbose || channel == 2) )); then
+            if (( terminal && ! finished )) && [[ "$channel" == 2 || -t 1 ]]; then printf '\r\033[K' >&2; fi
             printf '%s\n' "$line" >&"$channel"
-            last=-1
         fi
         if (( finished )); then continue; fi
         if [[ -z "$line" ]]; then
             finished=1
         elif (( terminal )); then
-            if (( SECONDS != last || (last_checked < 2 && checked >= 2) )); then
+            if (( SECONDS != last )); then
                 show_progress
                 last=$SECONDS
-                last_checked=$checked
             fi
         else
             # Log each 10% milestone in the same units used by the ETA.
@@ -596,6 +682,7 @@ sync_output() {
             fi
         fi
     done
+    if [[ -z "$plan" && "$expected" == unknown ]]; then expected=$planned; fi
     printf '%s %s %s %s %s %s %s %s %s %s\n' "$checked" "$scanned" "$scan_files" "$scanned_bytes" \
         "$sized" "$checked_bytes" "$planned" "$expected" "$deletes" "$report"
 }
@@ -669,7 +756,7 @@ apply_dsm() {
     fi
     recheck_volumes
     if [[ ! -d "$destination" ]]; then mkdir -- "$destination"; fi
-    printf '\nApplying the plan with Btrfs reflinks (%d files).\n' "$planned"
+    if (( verbose )); then printf '\nApplying the plan with Btrfs reflinks (%d files).\n' "$planned"; fi
     while IFS= read -r record; do
         length=${record%%|*}
         path=${record#*|}
@@ -688,25 +775,27 @@ apply_dsm() {
             if (( last > start )); then
                 estimate_time "$((last - start))" "$((planned - done_files))" "$done_files"
             fi
-            if (( terminal )); then printf '\r\033[K' >&2; fi
-            printf 'Btrfs clones %d/%d  Elapsed %s  ETA %s' "$done_files" "$planned" "$elapsed" "$eta" >&2
-            if (( ! terminal )); then printf '\n' >&2; fi
+            draw_bar 'Btrfs clones' Clone "$((done_files * 1000 / planned))" \
+                "$done_files/$planned files" "$done_files/$planned" "Elapsed $elapsed  ETA $eta" '' 0
         fi
     done < "$plan"
-    if (( terminal )); then printf '\r\033[K' >&2; fi
     (( done_files == planned )) || fail "The clone list was interrupted. Deletions skipped."
     recheck_volumes
     if (( deletes )); then
         # Both skip options together leave only deletions enabled. Never
         # read every file a second time for checksums or copy file data here.
-        printf 'Removing destination-only items under %s/\n' "$destination"
-        "$rsync_bin" -rv --delete --delete-delay --existing --ignore-existing \
+        status_line "Removing destination-only items ($deletes)"
+        "$rsync_bin" -r --delete --delete-delay --existing --ignore-existing \
             --max-delete="$deletes" "${filters[@]}" "$source_volume/" "$destination/"
     fi
-    printf 'Applied successfully. Files cloned: %d\n' "$done_files"
+    if (( verbose )); then printf '\nApplied successfully. Files cloned: %d\n' "$done_files"; fi
 }
 
 # Recheck the mounts after probing rsync and immediately before comparison.
+if ! start_report; then
+    if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; log_tmp=''; fi
+    printf 'Warning: cannot save the change list. Use --verbose for details.\n' >&2
+fi
 recheck_volumes
 if [[ "$comparison" == --checksum ]]; then
     byte_pair 0 "$total_bytes"
@@ -720,7 +809,7 @@ fi
 {
     result=$("$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1 |
         progress_events | sync_output)
-} 3>&1
+} 3>&1 4>>"${log_tmp:-/dev/null}"
 read -r checked scanned scan_files scanned_bytes sized checked_bytes planned expected deletes report <<< "$result"
 actual_counts "$report"
 # A sender list is authoritative. Older rsync supplies the same information
@@ -739,4 +828,14 @@ checked=$total
 checked_bytes=$total_bytes
 finished=1
 show_progress
+files_word=files
+items_word=items
+if [[ "$expected" == 1 ]]; then files_word='file'; fi
+if [[ "$deletes" == 1 ]]; then items_word='item'; fi
+if [[ "$mode" == --apply ]]; then
+    printf 'Copied or replaced  %s %s    Deleted  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
+else
+    printf 'Would copy or replace  %s %s    Would delete  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
+fi
+finish_report
 save_totals || printf 'Warning: unable to save the library totals for the next estimate.\n' >&2
