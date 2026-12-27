@@ -1,10 +1,24 @@
 #!/bin/bash
-# Mirror the NAS audio library to the Q2. Compatible with macOS Bash 3.2.
+# Mirror plexaudio on macOS (Bash 3.2+) or Synology DSM (Entware Bash).
 set -euo pipefail
 readonly started_at=$SECONDS
 
-readonly source_volume=/Volumes/plexaudio
-readonly q2_volume=/Volumes/q2
+platform=$(uname -s)
+case "$platform" in
+    Darwin)
+        readonly source_volume=/Volumes/plexaudio
+        readonly q2_volume=/Volumes/q2
+        cache_dir=Library/Caches
+        ;;
+    Linux)
+        export PATH="/opt/bin:/opt/sbin:$PATH"
+        export LC_ALL=C
+        readonly source_volume=/volume1/plexaudio
+        readonly q2_volume=/volume1/q2
+        cache_dir=.cache
+        ;;
+    *) printf 'This script supports macOS and Synology DSM.\n' >&2; exit 1 ;;
+esac
 readonly destination="$q2_volume/audio"
 
 usage() {
@@ -28,11 +42,22 @@ The NAS reports batches of files. Q2 progress advances as files are checked,
 so it can pause during a large file. ETA excludes any final write or cleanup.
 
 Each successful run, including a preview, saves the file count, entry count
-and exact regular-file bytes in ~/Library/Caches/sync-q2.last-count.
+and exact regular-file bytes in ~/$cache_dir/sync-q2.last-count.
 There is no preliminary scan. Before the first byte total is saved, checksum
 estimates use the previous rounded report of 769 GB. Dry runs leave both
 volumes unchanged.
 EOF
+    if [[ "$platform" == Linux ]]; then
+        cat <<'EOF'
+
+On Synology, use /opt/bin/bash, rsync and GNU cp, mv and stat. Both
+shares must exist on the same Btrfs volume. Skip @eaDir and the root
+#recycle and #snapshot folders. An apply uses rsync to plan, clones the
+changed files with cp --reflink=always, then runs a deletion-only pass
+if needed. An empty source blocks an apply. A preview cannot verify
+clone support because it leaves both shares unchanged.
+EOF
+    fi
 }
 
 fail() {
@@ -78,7 +103,11 @@ fi
 # Use the native macOS stat even when GNU coreutils is first on PATH.
 device_id() {
     local id
-    id=$(/usr/bin/stat -f '%d' "$1") || fail "Cannot inspect $1"
+    if [[ "$platform" == Darwin ]]; then
+        id=$(/usr/bin/stat -f '%d' "$1") || fail "Cannot inspect $1"
+    else
+        id=$(stat -c '%d' "$1") || fail "Cannot inspect $1"
+    fi
     [[ -n "$id" ]] || fail "No filesystem ID returned for $1"
     printf '%s\n' "$id"
 }
@@ -91,12 +120,59 @@ volume_id() {
     printf '%s\n' "$id"
 }
 
+# DSM shares can be Btrfs subvolumes without individual mount records.
+# Their device IDs can differ even when they share the same storage.
+check_dsm() {
+    local dir id point rest root_id='' src_mount='' dst_mount='' fs
+    local device='' backing src_inode dst_inode
+    [[ -r /proc/self/mountinfo ]] || fail "Cannot read the Linux mount table."
+    while IFS=' ' read -r id _ _ _ point rest; do
+        case "$point" in
+            /volume1|"$source_volume"|"$q2_volume")
+                [[ "$rest" == *' - btrfs '* ]] || fail "$point is not a Btrfs mount."
+                backing=${rest#* - btrfs }
+                backing=${backing%% *}
+                if [[ -n "$device" && "$device" != "$backing" && ! "$device" -ef "$backing" ]]; then
+                    fail "The shares must be on the same Btrfs volume."
+                fi
+                device=$backing
+                case "$point" in
+                    /volume1) root_id=$id ;;
+                    "$source_volume") src_mount=$id ;;
+                    "$q2_volume") dst_mount=$id ;;
+                esac
+                ;;
+            "$destination"|"$destination"/*)
+                fail "Unexpected mount inside the destination at $point"
+                ;;
+        esac
+    done < /proc/self/mountinfo
+    [[ -n "$root_id" ]] || fail "The Btrfs volume /volume1 is not mounted."
+    for dir in "$source_volume" "$q2_volume"; do
+        [[ -d "$dir" && ! -L "$dir" ]] || fail "Expected an existing DSM shared folder at $dir"
+        fs=$(stat -f -c '%T' "$dir") || fail "Cannot inspect the filesystem at $dir"
+        [[ "$fs" == btrfs ]] || fail "$dir must be on Btrfs."
+    done
+    [[ ! "$source_volume" -ef "$q2_volume" && ! "$source_volume" -ef "$destination" ]] ||
+        fail "Source and destination refer to the same directory."
+    source_id=$(device_id "$source_volume")
+    q2_id=$(device_id "$q2_volume")
+    src_inode=$(stat -c '%i' "$source_volume") || fail "Cannot inspect the source share."
+    dst_inode=$(stat -c '%i' "$q2_volume") || fail "Cannot inspect the Q2 share."
+    mount_ids="$device:$root_id:$src_mount:$dst_mount:$src_inode:$dst_inode"
+}
+
 check_volumes() {
     local parent_id destination_id
-    parent_id=$(device_id /Volumes)
-    source_id=$(volume_id "$source_volume")
-    q2_id=$(volume_id "$q2_volume")
-    [[ "$source_id" != "$q2_id" ]] || fail "Source and Q2 are on the same filesystem."
+    mount_ids=''
+    if [[ "$platform" == Darwin ]]; then
+        parent_id=$(device_id /Volumes)
+        source_id=$(volume_id "$source_volume")
+        q2_id=$(volume_id "$q2_volume")
+        [[ "$source_id" != "$q2_id" ]] || fail "Source and Q2 are on the same filesystem."
+    else
+        check_dsm
+    fi
     [[ -r "$source_volume" && -x "$source_volume" ]] || fail "Cannot read $source_volume"
     [[ -x "$q2_volume" ]] || fail "Cannot access $q2_volume"
 
@@ -113,15 +189,37 @@ check_volumes() {
     fi
 }
 
+recheck_volumes() {
+    check_volumes
+    [[ "$source_id:$q2_id:$mount_ids" == "$original_ids" ]] || fail "A volume changed before the sync."
+}
+
 check_volumes
-original_ids="$source_id:$q2_id"
+original_ids="$source_id:$q2_id:$mount_ids"
 
 rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
-exclude='--exclude=/exclude/'
-options=(-rvh "$comparison" --delete "$exclude" --stats)
+filters=('--exclude=/exclude/')
+if [[ "$platform" == Linux ]]; then
+    filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
+fi
+options=(-rvh "$comparison" --delete "${filters[@]}" --stats)
+plan=''
+clone_tmp=''
+cleanup() {
+    if [[ -n "$clone_tmp" ]]; then rm -f -- "$clone_tmp"; fi
+    if [[ -n "$plan" ]]; then rm -f -- "$plan"; fi
+}
 if [[ "$mode" != --apply ]]; then
     options+=(--dry-run)
-    printf 'DRY RUN  No files on either volume will be changed.\n'
+    printf 'DRY RUN  No source or destination files will be changed.\n'
+elif [[ "$platform" == Linux ]]; then
+    # Only the planner uses --checksum. A later deletion pass never copies data.
+    options+=(--dry-run)
+    plan=$(mktemp /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private change list."
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    printf 'APPLY  Planning with rsync, then cloning changed files before deletions.\n'
 else
     printf 'APPLY  Copying files and deleting destination-only items.\n'
 fi
@@ -148,12 +246,14 @@ fi
 # A large file can keep rsync quiet for minutes. Add a timer event on idle
 # terminals without interrupting a partial line in the macOS Bash 3.2 reader.
 # Without Perl the clock still updates with each progress report.
+perl_bin=$(type -P perl || true)
 progress_events() {
-    if (( ! terminal )) || [[ ! -x /usr/bin/perl ]]; then
+    if (( ! terminal )) || [[ -z "$perl_bin" ]] || ! "$perl_bin" -Mstrict -e 1 2>/dev/null; then
         cat
         return
     fi
-    /usr/bin/perl -e '
+    # shellcheck disable=SC2016
+    "$perl_bin" -e '
         use strict;
         $| = 1;
         my ($mask, $pending) = ("", "");
@@ -192,7 +292,7 @@ valid_bytes() {
 }
 
 if [[ -n "${HOME:-}" ]]; then
-    count_cache="$HOME/Library/Caches/sync-q2.last-count"
+    count_cache="$HOME/$cache_dir/sync-q2.last-count"
     if [[ -f "$count_cache" && ! -L "$count_cache" && -r "$count_cache" ]]; then
         {
             IFS= read -r previous || previous=
@@ -376,6 +476,7 @@ sync_output() {
     local print_line channel report='' last_checked=0 scan_started=$SECONDS eta_logged=0
     local first_check=-1 scanned_bytes=0 checked_bytes=0 scan_files=0 sized=0
     local id length info current_size='' file_size progress=0 target=$total
+    local planned=0 expected=unknown deletes=0
     local -a sizes
     if [[ "$comparison" == --checksum ]]; then target=$total_bytes; fi
     show_progress
@@ -419,6 +520,7 @@ sync_output() {
             'sending incremental file list'|'file list sent'|'generator starting pid='*|'generate_files '*) continue ;;
             '@.d'*) continue ;;
             '@del.|'*|'@*deleting'*)
+                deletes=$((deletes + 1))
                 line="deleting ${line#*|*|}"
                 print_line=1
                 ;;
@@ -428,6 +530,11 @@ sync_output() {
                 line=${line#*|}
                 length=${line%%|*}
                 line=${line#*|}
+                if [[ -n "$plan" && "$print_line" == 1 && "$line" != ./ ]]; then
+                    valid_bytes "$length" || fail "Invalid size in the rsync change list."
+                    printf '%s|%s\n' "$length" "$line" >> "$plan" || fail "Cannot save the change list."
+                    if [[ "$line" != */ ]]; then planned=$((planned + 1)); fi
+                fi
                 if [[ "$line" != */ ]]; then
                     checked=$((checked + 1))
                     if valid_bytes "$length"; then file_size=$length; fi
@@ -442,6 +549,12 @@ sync_output() {
                 report=${line#Number of files: }
                 print_line=1
                 finished=1
+                ;;
+            'Number of regular files transferred: '*|'Number of files transferred: '*)
+                expected=${line##* }
+                expected=${expected//,/}
+                if ! valid_count "$expected"; then expected=unknown; fi
+                print_line=1
                 ;;
             'rsync:'*|'rsync error:'*|'rsync warning:'*|'skipping non-regular file '*)
                 print_line=1
@@ -483,13 +596,118 @@ sync_output() {
             fi
         fi
     done
-    printf '%s %s %s %s %s %s %s\n' "$checked" "$scanned" "$scan_files" "$scanned_bytes" \
-        "$sized" "$checked_bytes" "$report"
+    printf '%s %s %s %s %s %s %s %s %s %s\n' "$checked" "$scanned" "$scan_files" "$scanned_bytes" \
+        "$sized" "$checked_bytes" "$planned" "$expected" "$deletes" "$report"
 }
 
-# Recheck the mounts after probing rsync and immediately before the only pass.
-check_volumes
-[[ "$source_id:$q2_id" == "$original_ids" ]] || fail "A volume changed before the sync."
+# rsync encodes control bytes and ambiguous backslashes as \#ooo. Decode
+# exactly those sequences once. A name is never executed as shell code.
+decode_path() {
+    local encoded=$1 escape='\\#([0-3][0-7][0-7])' match octet byte
+    relative=''
+    while [[ "$encoded" =~ $escape ]]; do
+        match=${BASH_REMATCH[0]}
+        octet=${BASH_REMATCH[1]}
+        [[ "$octet" != 000 ]] || fail "Invalid NUL in the change list."
+        printf -v byte '%b' "\\0$octet"
+        relative+="${encoded%%"$match"*}$byte"
+        encoded=${encoded#*"$match"}
+    done
+    relative+="$encoded"
+    case "/$relative/" in
+        *'//'*|*'/../'*|*'/./'*|'/exclude/'*|*'/@eaDir/'*|'/#recycle/'*|'/#snapshot/'*)
+            fail "Unsafe or excluded path in the change list: $1" ;;
+    esac
+}
+
+# Walk each directory component, rejecting links even when the final file
+# does not exist. Handle empty folders too. The Q2 share itself must exist.
+prepare_parent() {
+    local rest=$1 part src=$source_volume
+    parent=$destination
+    while [[ "$rest" == */* ]]; do
+        part=${rest%%/*}
+        rest=${rest#*/}
+        parent="$parent/$part"
+        src="$src/$part"
+        [[ -d "$src" && ! -L "$src" ]] || fail "Source directory changed: $src"
+        [[ ! -L "$parent" ]] || fail "Refusing a symbolic link at $parent"
+        if [[ ! -d "$parent" ]]; then
+            mkdir -- "$parent" || fail "Cannot create $parent"
+        fi
+    done
+}
+
+# Each clone is independent of the source. The sibling temporary file keeps
+# the old destination intact until the clone succeeds and has the right size.
+clone_file() {
+    local src="$source_volume/$relative" dst="$destination/$relative" size
+    [[ -f "$src" && ! -L "$src" ]] || fail "Source file changed: $src"
+    [[ ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || fail "Unexpected file type at $dst"
+    clone_tmp=$(mktemp "$parent/.sync-q2.XXXXXXXX") || fail "Cannot stage a clone in $parent"
+    "$cp_bin" --reflink=always -P --preserve=mode -- "$src" "$clone_tmp" ||
+        fail "Btrfs clone failed for $relative. No deletion pass will run."
+    [[ -f "$clone_tmp" && ! -L "$clone_tmp" ]] || fail "Invalid clone of $relative"
+    size=$(stat -c '%s' "$clone_tmp") || fail "Cannot inspect the clone of $relative"
+    [[ "$size" == "$1" ]] || fail "Size changed during cloning: $relative"
+    mv -fT -- "$clone_tmp" "$dst" || fail "Cannot install $dst"
+    clone_tmp=''
+}
+
+apply_dsm() {
+    local record path relative parent cp_bin length done_files=0
+    local start=$SECONDS last=-1 elapsed eta
+    [[ "$planned" == "$expected" && "$checked" == "$total" ]] ||
+        fail "The rsync change list is incomplete. No changes applied."
+    (( total > 0 )) || fail "The source has no eligible files. Refusing to empty the mirror."
+    if (( planned )); then
+        cp_bin=$(type -P cp) || fail "Install GNU cp with --reflink support."
+        [[ $("$cp_bin" --help 2>&1) == *--reflink* ]] ||
+            fail "Install the Entware coreutils-cp package for --reflink support."
+        [[ $(mv --help 2>&1) == *-T* ]] ||
+            fail "Install the Entware coreutils-mv package for mv -T support."
+    fi
+    recheck_volumes
+    if [[ ! -d "$destination" ]]; then mkdir -- "$destination"; fi
+    printf '\nApplying the plan with Btrfs reflinks (%d files).\n' "$planned"
+    while IFS= read -r record; do
+        length=${record%%|*}
+        path=${record#*|}
+        decode_path "${path%/}"
+        if [[ "$path" == */ ]]; then
+            prepare_parent "$relative/"
+            continue
+        fi
+        prepare_parent "$relative"
+        clone_file "$length"
+        done_files=$((done_files + 1))
+        if (( SECONDS != last && done_files < planned )); then
+            last=$SECONDS
+            format_duration elapsed "$((last - started_at))"
+            eta='--:--:--'
+            if (( last > start )); then
+                estimate_time "$((last - start))" "$((planned - done_files))" "$done_files"
+            fi
+            if (( terminal )); then printf '\r\033[K' >&2; fi
+            printf 'Btrfs clones %d/%d  Elapsed %s  ETA %s' "$done_files" "$planned" "$elapsed" "$eta" >&2
+            if (( ! terminal )); then printf '\n' >&2; fi
+        fi
+    done < "$plan"
+    if (( terminal )); then printf '\r\033[K' >&2; fi
+    (( done_files == planned )) || fail "The clone list was interrupted. Deletions skipped."
+    recheck_volumes
+    if (( deletes )); then
+        # Both skip options together leave only deletions enabled. Never
+        # read every file a second time for checksums or copy file data here.
+        printf 'Removing destination-only items under %s/\n' "$destination"
+        "$rsync_bin" -rv --delete --delete-delay --existing --ignore-existing \
+            --max-delete="$deletes" "${filters[@]}" "$source_volume/" "$destination/"
+    fi
+    printf 'Applied successfully. Files cloned: %d\n' "$done_files"
+}
+
+# Recheck the mounts after probing rsync and immediately before comparison.
+recheck_volumes
 if [[ "$comparison" == --checksum ]]; then
     byte_pair 0 "$total_bytes"
     printf 'Progress estimate based on %s (%s). File count estimate %d.\n' "${pair#*/}" "$byte_basis" "$total" >&2
@@ -503,7 +721,7 @@ fi
     result=$("$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1 |
         progress_events | sync_output)
 } 3>&1
-read -r checked scanned scan_files scanned_bytes sized checked_bytes report <<< "$result"
+read -r checked scanned scan_files scanned_bytes sized checked_bytes planned expected deletes report <<< "$result"
 actual_counts "$report"
 # A sender list is authoritative. Older rsync supplies the same information
 # in itemised output. Never substitute the rounded "Total file size" value.
@@ -512,9 +730,11 @@ if (( scan_files == total )); then
 elif (( sized == total )); then
     total_bytes=$checked_bytes
 else
+    if [[ -n "$plan" ]]; then fail "Incomplete rsync file lengths. No changes applied."; fi
     printf 'Warning: rsync completed but reported incomplete file lengths. Cache unchanged.\n' >&2
     exit 0
 fi
+if [[ -n "$plan" ]]; then apply_dsm; fi
 checked=$total
 checked_bytes=$total_bytes
 finished=1
