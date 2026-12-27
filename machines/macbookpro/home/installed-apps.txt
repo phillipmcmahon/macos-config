@@ -68,6 +68,7 @@ Microsoft Teams
 Microsoft Word
 Mimestream
 Moom
+Moonfin
 Mp3tag
 Mullvad VPN
 Music Assistant

@@ -1,3 +1,4 @@
+tap "cyriltovena/tap"
 tap "scaleninja/tap", trusted: true
 # Simple, modern, secure file encryption
 brew "age"
@@ -95,6 +96,8 @@ brew "wakeonlan"
 brew "xcodegen"
 # Tool for managing your YubiKey configuration
 brew "ykman"
+# Native macOS disk explorer with a live map and bulk cleanup
+brew "cyriltovena/tap/leech", trusted: true
 # Stand alone ad blocker
 cask "adguard"
 # VPN for privacy and security
