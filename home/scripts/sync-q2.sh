@@ -35,12 +35,18 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.4"
+readonly SCRIPT_VERSION="1.5"
+progress_open=0
 readonly started_at=$SECONDS
+audio_ref=uninitialised
 
 configure_platform() {
     # Platform paths and defaults. The Mac uses its native Bash 3.2, so keep
     # the shared code compatible with that version even with Entware on DSM.
+    # Directory names only. The same policy drives preflight, rsync and
+    # the protected preview. The two verification walks are unfiltered.
+    root_exclusions=exclude
+    any_exclusions=''
     case "$platform" in
         Darwin)
             readonly source_volume=/Volumes/plexaudio
@@ -52,9 +58,12 @@ configure_platform() {
             export LC_ALL=C
             readonly source_volume=/volume1/plexaudio
             readonly q2_volume=/volume1/q2
+            root_exclusions+=' #snapshot #recycle'
+            any_exclusions=@eaDir
             cache_dir=.cache
             ;;
     esac
+    readonly root_exclusions any_exclusions
     readonly destination="$q2_volume/audio"
     # Local time for both touch and verification, in YYYYMMDDhhmm.SS format.
     readonly FIXED_TOUCH_TIME="197711040412.17"
@@ -105,12 +114,18 @@ Previews never run touch. On macOS, reads may update access times.
 On Synology, previews preserve file and directory access times on both
 shares. Symlinks are skipped. Multiply linked files block retiming.
 Both platforms refuse an apply with no eligible source files.
+On macOS the copy runs without deletion. A fresh preview must match
+the copied source inventory before any planned removals can proceed.
+If a file would replace a non-empty directory, resolve the conflict
+before applying. The script never forces recursive removal.
+Avoid editing either tree during apply. A failed run can leave completed
+changes in place. Review a fresh preview before retrying.
 
 Both methods ignore modification times and include unchanged files in
 progress. Size-only estimates use entry and file counts. Checksum estimates
 use source bytes, including files that need no transfer. Sizes are decimal.
-The NAS reports batches of files. Q2 progress advances as files are checked,
-so it can pause during a large file. ETA excludes any final write or cleanup.
+The NAS groups unchanged files for progress updates. Q2 progress can
+pause during a large file. ETA excludes any final write or cleanup.
 
 Each successful sync or preview saves the file count, entry count
 and exact regular-file bytes in ~/$cache_dir/sync-q2.last-count.
@@ -132,12 +147,24 @@ Live syncs use rsync and GNU cp, mv and stat. Both shares must exist on
 the same Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
 changed files with cp --reflink=always and rechecks planned deletions
-before removing only those paths. A preview cannot test clone support.
+before removing only those paths. The script checks each planned file
+before cloning and again before installation. A preview cannot test clone
+support. On noatime mounts with suitable find support, only incorrect
+timestamps are rewritten.
 EOF
     fi
 }
 
+# Calls before setup_terminal (including usage errors) are safe.
+end_progress() {
+    if (( progress_open )); then
+        printf '\n' >&2
+        progress_open=0
+    fi
+}
+
 fail() {
+    end_progress
     printf 'ERROR  %s\n' "$1" >&2
     # Verification reserves status 1 for a completed check with mismatches.
     if [[ "$mode" == --verify-* ]]; then exit 2; fi
@@ -193,9 +220,8 @@ parse_options() {
                 ;;
         esac
     done
-    if [[ -z "$comparison" ]]; then
-        comparison=--size-only
-    fi
+    if [[ -z "$mode" ]]; then mode=--dry-run; fi
+    if [[ -z "$comparison" ]]; then comparison=--size-only; fi
 }
 
 # An unmounted volume can leave an ordinary directory under /Volumes.
@@ -230,7 +256,7 @@ check_dsm_share() {
 # Their device IDs can differ even when they share the same storage.
 check_dsm() {
     local id point rest root_id='' src_mount='' dst_mount=''
-    local device='' backing src_inode dst_inode
+    local device='' backing src_inode dst_inode volume_options='' q2_options=''
     [[ -r /proc/self/mountinfo ]] || fail "Cannot read the Linux mount table."
     # Fields 1 and 5 identify the mount and its path. Skip the variable
     # mount options by locating the filesystem type after the separator.
@@ -246,9 +272,9 @@ check_dsm() {
                 fi
                 device=$backing
                 case "$point" in
-                    /volume1) root_id=$id ;;
+                    /volume1) root_id=$id; volume_options=${rest%% *} ;;
                     "$source_volume") src_mount=$id ;;
-                    "$q2_volume") dst_mount=$id ;;
+                    "$q2_volume") dst_mount=$id; q2_options=${rest%% *} ;;
                 esac
                 ;;
             "$destination"|"$destination"/*)
@@ -258,6 +284,10 @@ check_dsm() {
         esac
     done < /proc/self/mountinfo
     [[ -n "$root_id" ]] || fail "The Btrfs volume /volume1 is not mounted."
+    # The share may have its own mount flags. Never infer noatime from
+    # /volume1 when a more specific Q2 mount exists.
+    noatime=0
+    if [[ ",${q2_options:-$volume_options}," == *,noatime,* ]]; then noatime=1; fi
     check_dsm_share "$q2_volume"
     q2_id=$(device_id "$q2_volume")
     if [[ "$mode" == --verify-timestamps ]]; then return 0; fi
@@ -294,7 +324,7 @@ mac_has_file() {
     for path in "$1"/*; do
         [[ ! -L "$path" ]] || continue
         if [[ -f "$path" ]]; then return 0; fi
-        if [[ -d "$path" && "$path" != "$source_volume/exclude" ]] && mac_has_file "$path"; then
+        if [[ -d "$path" ]] && ! excluded_path "${path#"$source_volume/"}"/ && mac_has_file "$path"; then
             return 0
         fi
     done
@@ -324,7 +354,7 @@ check_volumes() {
     fi
     [[ -x "$q2_volume" ]] || fail "Cannot access $q2_volume"
 
-    # rsync can create audio/ on the first live run. Never follow a redirected target.
+    # A first apply may need to create audio/. Never follow a redirected target.
     [[ ! -L "$destination" ]] || fail "$destination is a symbolic link."
     if [[ -e "$destination" ]]; then
         [[ -d "$destination" ]] || fail "$destination is not a directory."
@@ -332,6 +362,10 @@ check_volumes() {
         [[ "$destination_id" == "$q2_id" ]] || fail "$destination is on a separate filesystem."
     fi
     if [[ "$mode" == --apply ]]; then
+        if [[ "$audio_ref" == uninitialised ]]; then
+            audio_ref=missing
+            if [[ -d "$destination" ]]; then pin_audio_root; fi
+        fi
         [[ -w "$destination" || ( ! -e "$destination" && -w "$q2_volume" ) ]] ||
             fail "Cannot write to $destination"
     fi
@@ -342,13 +376,57 @@ check_volumes() {
 recheck_volumes() {
     check_volumes
     [[ "$source_id:$q2_id:$mount_ids" == "$original_ids" ]] || fail "A volume changed before the sync."
+    if [[ "$mode" == --apply ]]; then assert_audio_root; fi
+}
+
+# Pin audio/ independently of the two shares. Keeping descriptor 8 open
+# prevents reuse of the original inode if the directory is moved or removed.
+# Some macOS systems expose /dev/fd as device nodes. Use BSD stat there.
+pin_audio_root() {
+    exec 8< "$destination" || fail "Cannot open $destination"
+    audio_ref=/proc/self/fd/8
+    if [[ "$platform" == Darwin ]]; then
+        audio_ref=/dev/fd/8
+        if [[ ! "$destination" -ef "$audio_ref" ]]; then
+            audio_ref=''
+            audio_id=$(/usr/bin/stat -f '%d:%i' "$destination") || fail "Cannot identify $destination"
+            [[ -n "$audio_id" ]] || fail "Missing directory identity for $destination"
+        fi
+    fi
+}
+
+assert_audio_root() {
+    local current
+    if [[ "$audio_ref" == missing ]]; then
+        [[ ! -e "$destination" && ! -L "$destination" ]] && return 0
+    elif [[ -d "$destination" && ! -L "$destination" ]]; then
+        if [[ -n "$audio_ref" ]]; then
+            [[ "$destination" -ef "$audio_ref" ]] && return 0
+        else
+            current=$(/usr/bin/stat -f '%d:%i' "$destination") || fail "Cannot identify $destination"
+            [[ "$current" == "$audio_id" ]] && return 0
+        fi
+    fi
+    fail "The audio directory changed during the sync. Stopping at $destination"
+}
+
+# Only this process may create a previously absent root. mkdir without -p
+# fails if a different process got there first.
+ensure_audio_root() {
+    assert_audio_root
+    if [[ "$audio_ref" == missing ]]; then
+        mkdir -- "$destination" || fail "Cannot create $destination"
+        pin_audio_root
+        recheck_volumes
+    fi
 }
 
 # Linux rsync --open-noatime protects files but its directory listings
 # can still change atime. Check protection before listing directories or
 # reading file data on either tree, including during timestamp verification.
 nas_read_only() {
-    "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" "$0" <<'PYTHON'
+    Q2_ROOT_EXCLUSIONS="$root_exclusions" Q2_ANY_EXCLUSIONS="$any_exclusions" \
+        "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" "$0" <<'PYTHON'
 import errno
 import os
 import re
@@ -446,21 +524,22 @@ def verify_times(fd):
     return int(mismatched)
 
 
-def access_snapshot(root):
+def access_times(root):
     # Reuse the protected directory walk. Record actual atimes, including
     # the root and excluded paths, without opening any regular files.
     info = os.lstat(root)
     if not stat.S_ISDIR(info.st_mode):
         raise OSError(f"Expected a directory at {root!r}")
     with protected(None, root, root, info) as fd:
-        return {path: entry.st_atime_ns for path, entry in verify_tree(fd, root)}
+        for path, entry in verify_tree(fd, root):
+            yield path, entry.st_atime_ns
 
 
 def check_preview(method):
     import subprocess
 
     print(f"\n{method}  Recording access times on both trees...")
-    before = {root: access_snapshot(root) for root in (source, destination)}
+    before = {root: dict(access_times(root)) for root in (source, destination)}
 
     # Run the same command a user would run. Inherit the terminal for the
     # progress bar and ETA. Never forward the caller's flags to the child.
@@ -471,17 +550,23 @@ def check_preview(method):
     print(f"{method}  Checking access times...")
     failed = False
     for root, old in before.items():
-        new = access_snapshot(root)
-        changes = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+        # Consume each baseline as we walk. Only missing paths are left.
+        count = len(old)
+        changes = []
+        for path, current in access_times(root):
+            previous = old.pop(path, "missing")
+            if previous != current:
+                changes.append((path, previous, current))
+        changes.extend((path, previous, "missing") for path, previous in old.items())
         if not changes:
-            unit = "item" if len(old) == 1 else "items"
-            print(f"PASS  {method}  {root}  {len(old)} {unit} unchanged")
+            unit = "item" if count == 1 else "items"
+            print(f"PASS  {method}  {root}  {count} {unit} unchanged")
             continue
         failed = True
         unit = "difference" if len(changes) == 1 else "differences"
         print(f"FAIL  {method}  {root}  {len(changes)} {unit} (atime in ns)")
-        for path in changes:
-            print(f"  {path!r}  {old.get(path, 'missing')} -> {new.get(path, 'missing')}")
+        for path, previous, current in sorted(changes):
+            print(f"  {path!r}  {previous} -> {current}")
     return failed
 
 
@@ -492,10 +577,6 @@ escapes = re.compile(rb"[\x01-\x08\x0a-\x1f]|\\(?=#[0-9]{3})")
 
 def escaped(path):
     return escapes.sub(lambda m: b"\\#%03o" % m[0][0], os.fsencode(path))
-
-
-def item(code, path, length=0):
-    sys.stdout.buffer.write(b"@%s|%d|%s\n" % (code, length, escaped(path)))
 
 
 def read_block(fd, size, path):
@@ -513,49 +594,72 @@ def read_block(fd, size, path):
     raise OSError(f"Short read of {path!r}")
 
 
-def needs_copy(src, dst, name, path, left, right):
-    if right is None or left.st_size != right.st_size:
-        return True
-    if not checksum:
+class Preview:
+    def __init__(self):
+        self.root_only = set(os.environ["Q2_ROOT_EXCLUSIONS"].split())
+        self.anywhere = set(os.environ["Q2_ANY_EXCLUSIONS"].split())
+        self.files = self.skipped = self.copies = self.deletions = 0
+        self.size = self.copy_bytes = self.matches = self.match_bytes = 0
+        self.dirs = 1  # Count the source root even if audio/ is missing.
+        self.last_flush = time.monotonic()
+        self.linked = False
+
+    def flush(self):
+        # Unchanged names are never displayed or logged. Batch their exact
+        # file and source byte counts, in order with all other events.
+        if self.matches:
+            print("Q2_SAME", self.matches, self.match_bytes)
+            self.matches = self.match_bytes = 0
+            self.last_flush = time.monotonic()
+
+    def item(self, code, path, length=0):
+        self.flush()
+        sys.stdout.buffer.write(b"@%s|%d|%s\n" % (code, length, escaped(path)))
+
+    def destination_info(self, fd, name):
+        info = metadata(fd, name)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            self.linked = True
+        return info
+
+    def needs_copy(self, src, dst, name, path, left, right):
+        if right is None or left.st_size != right.st_size:
+            return True
+        if not checksum:
+            return False
+
+        # Keep both descriptors protected until the comparison finishes. Even
+        # an early return runs both post-read checks for concurrent changes.
+        src_path = os.path.join(source, path)
+        dst_path = os.path.join(destination, path)
+        with protected(src, name, src_path, left) as src_fd, \
+                protected(dst, name, dst_path, right) as dst_fd:
+            done = 0
+            last = time.monotonic()
+            while done < left.st_size:
+                size = min(BLOCK_SIZE, left.st_size - done)
+                if read_block(src_fd, size, src_path) != read_block(dst_fd, size, dst_path):
+                    return True
+                done += size
+                now = time.monotonic()
+                if done < left.st_size and now - last >= 0.5:
+                    # Paired reads advance by one source block. The final item
+                    # replaces this partial count with the full source size.
+                    self.flush()
+                    print("Q2_PARTIAL", done)
+                    last = now
         return False
 
-    # Keep both descriptors protected until the comparison finishes. Even
-    # an early return runs both post-read checks for concurrent changes.
-    src_path = os.path.join(source, path)
-    dst_path = os.path.join(destination, path)
-    with protected(src, name, src_path, left) as src_fd, \
-            protected(dst, name, dst_path, right) as dst_fd:
-        done = 0
-        last = time.monotonic()
-        while done < left.st_size:
-            size = min(BLOCK_SIZE, left.st_size - done)
-            if read_block(src_fd, size, src_path) != read_block(dst_fd, size, dst_path):
-                return True
-            done += size
-            now = time.monotonic()
-            if done < left.st_size and now - last >= 0.5:
-                # Paired reads advance by one source block. The final item
-                # replaces this partial count with the full source size.
-                print("Q2_PARTIAL", done)
-                last = now
-    return False
-
-
-def extra(parent, name, path, info):
-    # Only enumerate destination-only directories. Links are leaf entries.
-    count = 1
-    if stat.S_ISDIR(info.st_mode):
-        with protected(parent, name, os.path.join(destination, path), info) as fd:
-            for child in sorted(os.listdir(fd)):
-                count += extra(fd, child, os.path.join(path, child), metadata(fd, child))
-        path += "/"
-    item(b"*deleting", path)
-    return count
-
-
-class Preview:
-    files = skipped = copies = deletions = size = copy_bytes = 0
-    dirs = 1  # The source root counts even when audio/ does not exist yet.
+    def extra(self, parent, name, path):
+        # Only enumerate destination-only directories. Links are leaf entries.
+        info = self.destination_info(parent, name)
+        if stat.S_ISDIR(info.st_mode):
+            with protected(parent, name, os.path.join(destination, path), info) as fd:
+                for child in sorted(os.listdir(fd)):
+                    self.extra(fd, child, os.path.join(path, child))
+            path += "/"
+        self.item(b"*deleting", path)
+        self.deletions += 1
 
     def walk(self, src, dst, prefix=""):
         pending = set(os.listdir(dst)) if dst is not None else set()
@@ -563,12 +667,12 @@ class Preview:
             path = os.path.join(prefix, name)
             left = metadata(src, name)
             directory = stat.S_ISDIR(left.st_mode)
-            if directory and (name == "@eaDir" or
-                              (not prefix and name in ("exclude", "#snapshot", "#recycle"))):
+            if directory and (name in self.anywhere or (not prefix and name in self.root_only)):
                 continue
-            right = metadata(dst, name) if name in pending else None
+            right = self.destination_info(dst, name) if name in pending else None
             pending.discard(name)
             if not directory and not stat.S_ISREG(left.st_mode):
+                self.flush()
                 self.skipped += 1
                 sys.stdout.buffer.write(b'skipping non-regular file "' + escaped(path) + b'"\n')
                 continue
@@ -577,28 +681,33 @@ class Preview:
             if directory:
                 self.dirs += 1
                 if right is None:
-                    item(b"cd", path + "/")
+                    self.item(b"cd", path + "/")
                 with protected(src, name, os.path.join(source, path), left) as sub_src:
                     with protected(dst, name, os.path.join(destination, path), right) as sub_dst:
                         self.walk(sub_src, sub_dst, path)
             else:
                 self.files += 1
                 self.size += left.st_size
-                changed = needs_copy(src, dst, name, path, left, right)
-                if changed:
+                if self.needs_copy(src, dst, name, path, left, right):
                     self.copies += 1
                     self.copy_bytes += left.st_size
-                item(b">f" if changed else b".f", path, left.st_size)
+                    self.item(b">f", path, left.st_size)
+                else:
+                    self.matches += 1
+                    self.match_bytes += left.st_size
+                    if self.matches >= 256 or time.monotonic() - self.last_flush >= 0.25:
+                        self.flush()
         for name in sorted(pending):
-            self.deletions += extra(dst, name, os.path.join(prefix, name), metadata(dst, name))
+            self.extra(dst, name, os.path.join(prefix, name))
 
     def stats(self):
-        total = self.files + self.dirs + self.skipped
-        print(f"Number of files: {total} (reg: {self.files}, dir: {self.dirs}, skipped: {self.skipped})")
-        print(f"Number of deleted files: {self.deletions}")
-        print(f"Number of regular files transferred: {self.copies}")
-        print(f"Total regular file size: {self.size} bytes")
-        print(f"Total transferred file size: {self.copy_bytes} bytes (DRY RUN)")
+        self.flush()
+        if not self.files:
+            print("Warning: Apply blocked. The source has no eligible files.")
+        if self.linked:
+            print("Warning: Apply blocked. Resolve hard links in audio/ before setting timestamps.")
+        print("Q2_TOTALS", self.files, self.dirs, self.skipped, self.copies,
+              self.deletions, self.size, self.copy_bytes)
 
 
 def run():
@@ -641,9 +750,10 @@ configure_timestamps() {
     # DSM checks Btrfs above. On a Mac, identify the Q2 mount before
     # attempting any timestamp changes. exFAT cannot represent 1977.
     set_times=1
-    printf -v time_label '%s-%s-%s %s:%s:%s local time on apply (including audio/)' \
+    printf -v fixed_clock '%s-%s-%s %s:%s:%s' \
         "${FIXED_TOUCH_TIME:0:4}" "${FIXED_TOUCH_TIME:4:2}" "${FIXED_TOUCH_TIME:6:2}" \
         "${FIXED_TOUCH_TIME:8:2}" "${FIXED_TOUCH_TIME:10:2}" "${FIXED_TOUCH_TIME:13:2}"
+    time_label="$fixed_clock local time on apply (including audio/)"
     if [[ "$platform" == Darwin ]]; then
         volume_info=$(LC_ALL=C /usr/sbin/diskutil info "$q2_volume" 2>/dev/null || true)
         fs_pattern='(File System Personality|Type \(Bundle\)):[[:blank:]]*([^[:space:]]+)'
@@ -659,7 +769,7 @@ configure_timestamps() {
     fi
 }
 
-# Use a private directory for live DSM plans. No cache, reports or working
+# Use a private directory for live plans. No cache, reports or working
 # files are initialised for --verify-timestamps, --help or --version.
 setup_run() {
     work_dir=''
@@ -667,18 +777,23 @@ setup_run() {
     log_tmp=''
     cache_tmp=''
     log_path=''
+    stage='preparing the sync'
+    copied_count=0
+    removed_count=0
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
+    if [[ "$mode" == --apply ]]; then
+        work_dir=$(mktemp -d /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private plan directory."
+    fi
     if (( nas_preview )); then
         printf 'DRY RUN  Protected NAS preview. File and directory access times are preserved.\n'
     elif [[ "$mode" != --apply ]]; then
         printf 'DRY RUN  No copies, deletions or timestamp writes. Reads may update access times.\n'
     elif [[ "$platform" == Linux ]]; then
-        work_dir=$(mktemp -d /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private plan directory."
         printf 'APPLY  Planning with rsync, then cloning changed files before deletions.\n'
     else
-        printf 'APPLY  Copying files and deleting destination-only items.\n'
+        printf 'APPLY  Copying first, then checking the inventory before deleting destination-only items.\n'
     fi
     printf 'Source       %s/\nDestination  %s/\nComparison   %s\n' \
         "$source_volume" "$destination" "$comparison"
@@ -686,12 +801,19 @@ setup_run() {
 }
 
 cleanup() {
-    local path
+    local rc=$? path
+    if (( rc )); then
+        end_progress
+        if [[ "$mode" == --apply ]]; then
+            printf 'Apply stopped while %s. Files copied: %s. Items removed: %d.\n' \
+                "$stage" "$copied_count" "$removed_count" >&2
+        fi
+    fi
     for path in "$clone_tmp" "$log_tmp" "$cache_tmp"; do
         if [[ -n "$path" ]]; then rm -f -- "$path"; fi
     done
     if [[ -n "$work_dir" ]]; then
-        rm -f -- "$work_dir/copy" "$work_dir/delete" "$work_dir/recheck"
+        rm -f -- "$work_dir/copy" "$work_dir/delete" "$work_dir/recheck" "$work_dir/current"
         rmdir -- "$work_dir"
     fi
 }
@@ -723,7 +845,8 @@ setup_terminal() {
 status_line() {
     if (( terminal )); then
         printf '\r%s\033[K' "$1" >&2
-        if (( ${2:-0} )); then printf '\n' >&2; fi
+        progress_open=1
+        if (( ${2:-0} )); then end_progress; fi
     else
         printf '%s\n' "$1" >&2
     fi
@@ -980,6 +1103,10 @@ show_progress() {
     fi
     if (( finished )); then
         percent=1000
+    elif (( target > 0 && done_units == target )); then
+        # The last batch can coincide with a timer tick. Leave the bar
+        # just short of completion until all totals and exit codes agree.
+        percent=999
     elif (( done_units >= target )); then
         # A stale cache is never grounds to claim success.
         percent=-1
@@ -996,12 +1123,12 @@ show_progress() {
 configure_rsync() {
     local -a scan_options
     rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
-    filters=(--delete-excluded '--exclude=/exclude/')
-    if [[ "$platform" == Linux ]]; then
-        filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
-    fi
+    local name
+    filters=()
+    for name in $root_exclusions; do filters+=("--exclude=/$name/"); done
+    for name in $any_exclusions; do filters+=("--exclude=$name/"); done
     item_format='--out-format=@%i|%l|%n%L'
-    options=(-rvh "$comparison" --delete "${filters[@]}" --stats -ii "$item_format")
+    options=(-rvh "$comparison" "${filters[@]}" --stats -ii "$item_format")
     scan_options=(--outbuf=L -M--msgs2stderr --8-bit-output -M--debug=FLIST0)
     if [[ "$comparison" == --checksum ]]; then
         scan_options+=(--debug=FLIST3)
@@ -1019,19 +1146,24 @@ configure_rsync() {
         modern=1
         options+=("${scan_options[@]}")
     fi
-    if [[ "$mode" != --apply || "$platform" == Linux ]]; then options+=(--dry-run); fi
+    # Only a dry run may ask rsync for deletions, including excluded items.
+    if [[ "$mode" != --apply || "$platform" == Linux ]]; then
+        options+=(--dry-run --delete --delete-excluded)
+    fi
 }
 
-# Only changes need path checks and reporting. For DSM apply, keep the two
-# private manifests separate from the human-readable log. A deletion goes
-# into the final log only after that exact directory entry was removed.
+# Descriptor 4 holds the report. On DSM, 5 and 6 hold the private copy
+# and removal plans. On the Mac, 5 holds the source inventory instead.
+# Only completed removals go into a live report.
 record_change() {
     local action=$1 name=$2 length=$3 relative parent identity
-    if [[ -n "$work_dir" ]]; then
+    if [[ "$platform" == Linux && -n "$work_dir" ]]; then
         case "$action" in
             COPY|MKDIR)
                 check_change "$name" preflight
-                printf '%s|%s\n' "$length" "$name" >&5 || fail "Cannot write the clone plan."
+                identity=directory
+                if [[ "$action" == COPY ]]; then copy_identity "$length"; fi
+                printf '%s|%s|%s\n' "$length" "$identity" "$name" >&5 || fail "Cannot write the clone plan."
                 ;;
             DELETE)
                 deletion_identity "$name"
@@ -1043,8 +1175,8 @@ record_change() {
     printf '%s\t%s\n' "$action" "$name" >&4 || fail "Cannot write the change list."
 }
 
-# Split only the first two separators. The encoded name can contain pipes,
-# spaces and text that looks like another rsync record.
+# Updates sync_output's counters, line and print_line. Split only the first
+# two separators. An encoded name can contain pipes or resemble a record.
 read_item() {
     local code=${line%%|*} tail=${line#*|} length
     length=${tail%%|*}
@@ -1052,6 +1184,7 @@ read_item() {
     [[ "$tail" != "$line" && -n "$line" ]] || fail "Malformed rsync item."
     case "$code" in
         '@*deleting'*)
+            [[ "$platform" != Darwin || "$mode" != --apply ]] || fail "Unexpected deletion during copy."
             deletes=$((deletes + 1))
             record_change DELETE "$line" 0
             line="deleting $line"
@@ -1094,29 +1227,76 @@ refresh_progress() {
     fi
 }
 
-# The pipeline runs in a subshell. Descriptor 1 returns the counters, 2
-# carries progress and errors, 3 verbose output and 4 the change report.
+# Only protected previews emit these numeric records. The counters belong
+# to sync_output. Check batches against the scanner's independent totals.
+read_preview_event() {
+    local count bytes files dirs skipped size copy_bytes extra
+    (( nas_preview && ! preview_complete )) || fail "Unexpected preview record."
+    case "$line" in
+        'Q2_PARTIAL '*)
+            partial_bytes=${line#Q2_PARTIAL }
+            valid_bytes "$partial_bytes" || fail "Invalid preview byte count."
+            first_check=$scan_started
+            ;;
+        'Q2_SAME '*)
+            read -r count bytes extra <<< "${line#Q2_SAME }"
+            if ! valid_count "$count" || ! valid_bytes "$bytes" || [[ -n "$extra" ]] ||
+               (( count < 1 || count > 256 )); then
+                fail "Invalid preview batch."
+            fi
+            checked=$((checked + count))
+            checked_bytes=$((checked_bytes + bytes))
+            match_bytes=$((match_bytes + bytes))
+            partial_bytes=0
+            first_check=$scan_started
+            ;;
+        'Q2_TOTALS '*)
+            read -r files dirs skipped expected reported_deletes size copy_bytes extra <<< "${line#Q2_TOTALS }"
+            valid_count "$files" && valid_count "$dirs" && valid_count "$skipped" &&
+                valid_count "$expected" && valid_count "$reported_deletes" && valid_bytes "$size" &&
+                valid_bytes "$copy_bytes" && [[ -z "$extra" ]] || fail "Invalid preview totals."
+            report=$((files + dirs + skipped))
+            if ! valid_count "$report" || (( dirs == 0 || files != checked || size != checked_bytes ||
+                match_bytes + copy_bytes != size || skipped != skips || partial_bytes != 0 )); then
+                fail "Incomplete preview records."
+            fi
+            finished=1
+            preview_complete=1
+            if (( verbose )); then
+                printf -v line '%s\n%s\n%s\n%s\n%s' \
+                    "Number of files: $report (reg: $files, dir: $dirs, skipped: $skipped)" \
+                    "Number of deleted files: $reported_deletes" \
+                    "Number of regular files transferred: $expected" \
+                    "Total regular file size: $size bytes" \
+                    "Total transferred file size: $copy_bytes bytes (DRY RUN)"
+                print_line=1
+            fi
+            ;;
+        *) fail "Unrecognised preview record." ;;
+    esac
+}
+
+# The reader owns all counters for this pipeline. Keep the record loop
+# inline to avoid a shell function call for every rsync debug message.
+# Descriptor 1 returns the counters, 2 carries progress and errors, 3 is
+# the caller's stdout for --verbose.
 sync_output() {
     local line info length checked=0 scanned=0 finished=0 last step=0
     local print_line channel report='' scan_started=$SECONDS eta_logged=0
     local first_check=-1 scanned_bytes=0 checked_bytes=0 partial_bytes=0 target=$total
     local planned=0 expected=unknown deletes=0 reported_deletes=unknown
+    local preview_complete=0 match_bytes=0 skips=0 inventory=0
     if [[ "$comparison" == --checksum ]]; then target=$total_bytes; fi
+    if [[ "$platform" == Darwin && "$mode" == --apply ]]; then inventory=1; fi
     show_progress
     last=$SECONDS
     while IFS= read -r line; do
         print_line=0
         channel=3
+        if (( inventory )) && [[ "$line" == @* ]]; then mac_inventory_item "$line"; fi
         case "$line" in
             $'\001') ;;
-            'Q2_PARTIAL '*)
-                # A DSM checksum preview can report work within a large file.
-                if (( nas_preview )); then
-                    partial_bytes=${line#Q2_PARTIAL }
-                    valid_bytes "$partial_bytes" || fail "Invalid preview byte count."
-                    first_check=$scan_started
-                fi
-                ;;
+            Q2_*) read_preview_event ;;
             '[sender] make_file('*) scanned=$((scanned + 1)) ;;
             '[sender] i='*)
                 info=${line##* mode=}
@@ -1149,16 +1329,17 @@ sync_output() {
                 reported_deletes=${line#Number of deleted files: }
                 reported_deletes=${reported_deletes%% *}
                 reported_deletes=${reported_deletes//,/}
-                print_line=1
+                # Mac copies never delete. Print the actual total after validation.
+                if (( ! inventory )); then print_line=1; fi
                 ;;
             'skipping non-regular file '*)
+                skips=$((skips + 1))
                 record_change SKIP "$line" 0
                 print_line=$verbose
                 ;;
             'created directory '*|'sending file list'*) print_line=$verbose ;;
-            'ERROR  '*)
-                # Finish the in-place preview line before reporting a failure.
-                if (( terminal )); then printf '\n' >&2; fi
+            'ERROR  '*|'Warning: Apply blocked.'*)
+                end_progress
                 printf '%s\n' "$line" >&2
                 continue
                 ;;
@@ -1169,12 +1350,18 @@ sync_output() {
                 ;;
         esac
         if (( print_line && (verbose || channel == 2) )); then
-            if (( terminal )) && [[ -t "$channel" ]]; then printf '\r\033[K' >&2; fi
+            if (( terminal )) && [[ -t "$channel" ]]; then
+                printf '\r\033[K' >&2
+                progress_open=0
+            fi
             printf '%s\n' "$line" >&"$channel"
         fi
         if [[ -z "$line" ]]; then finished=1; fi
         if (( ! finished && (!terminal || SECONDS != last) )); then refresh_progress; fi
     done
+    # Leave a failed producer's status intact. Missing totals on an otherwise
+    # successful pipeline still fail compare_library's completeness check.
+    if (( nas_preview && ! preview_complete )); then report=''; fi
     printf '%s %s %s %s %s %s %s %s\n' "$checked" "$scanned" "$checked_bytes" \
         "$planned" "$expected" "$deletes" "$reported_deletes" "$report"
 }
@@ -1198,7 +1385,7 @@ compare_library() {
     if [[ "$reported_deletes" != unknown && "$reported_deletes" != "$deletes" ]]; then
         fail "The rsync deletion list is incomplete."
     fi
-    if [[ "$expected" == unknown && -z "$work_dir" ]]; then expected=$planned; fi
+    if [[ "$expected" == unknown && ( -z "$work_dir" || "$platform" == Darwin ) ]]; then expected=$planned; fi
     [[ "$planned" == "$expected" && -n "$report" ]] || fail "The rsync change list is incomplete."
     actual_counts "$report"
     [[ "$checked" == "$total" ]] || fail "The number of files checked does not match the rsync list."
@@ -1226,10 +1413,14 @@ decode_path() {
 
 # Keep the final slash only for directories. A file named "exclude" is valid.
 excluded_path() {
-    case "/$1" in
-        '/exclude/'*|*'/@eaDir/'*|'/#recycle/'*|'/#snapshot/'*) return 0 ;;
-        *) return 1 ;;
-    esac
+    local name
+    for name in $root_exclusions; do
+        [[ "$1" == "$name/"* ]] && return 0
+    done
+    for name in $any_exclusions; do
+        [[ "/$1" == *"/$name/"* ]] && return 0
+    done
+    return 1
 }
 
 # Preflight every DSM change while reading rsync output. Repeat these tests
@@ -1250,7 +1441,8 @@ check_change() {
         [[ ! -L "$parent" && ( ! -e "$parent" || -d "$parent" ) ]] ||
             fail "Expected a directory at $parent. Resolve the collision before syncing."
         if [[ "$phase" == install && ! -d "$parent" ]]; then
-            mkdir -- "$parent" || fail "Cannot create $parent"
+            assert_audio_root
+            mkdir -- "$audio_ref/${parent#"$destination/"}" || fail "Cannot create $parent"
         fi
     done
     if [[ -n "$rest" ]]; then
@@ -1278,19 +1470,83 @@ deletion_identity() {
     elif [[ ! -L "$target" && -d "$target" ]]; then
         fail "File became a directory: $target"
     fi
-    # GNU stat does not follow symlinks unless -L is specified. ctime catches
-    # a replacement that reused the same inode between planning and deletion.
-    identity=$(stat -c '%d:%i:%f|%z' -- "$target") || fail "Cannot identify $target"
+    # Both stat variants inspect the link itself. Include ctime to detect
+    # replacement between checks even if the filesystem reused an inode.
+    if [[ "$platform" == Darwin ]]; then
+        identity=$(/usr/bin/stat -f '%d:%i:%p|%.9Fc:%.9Fm:%z' "$target") || fail "Cannot identify $target"
+    else
+        identity=$(stat -c '%d:%i:%f|%z' -- "$target") || fail "Cannot identify $target"
+    fi
     [[ "${identity%%:*}" == "$q2_id" ]] || fail "Refusing to cross a filesystem at $target"
 }
 
-# Run rsync a second time in read-only mode only when there are deletions.
+# Compare regular file paths and lengths, plus directories by name. Do not
+# compare the item code itself as a newly installed file should now match.
+# Both passes use the same rsync escapes, including for embedded newlines.
+mac_inventory_item() {
+    case "$1" in
+        '@.d'*|'@cd'*) printf 'd|%s\n' "${1#*|*|}" >&5 || fail "Cannot record a directory." ;;
+        '@.f'*|'@>f'*|'@<f'*) printf '%s\n' "${1#*|}" >&5 || fail "Cannot record a file." ;;
+    esac
+}
+
+# A successful copy proves which files rsync actually saw. Compare that
+# inventory with the deletion scan before accepting any removals. This
+# metadata-only scan avoids reading the entire library twice for checksums.
+apply_mac_deletions() {
+    local line encoded relative identity reported=unknown observed=''
+    local -a plan_options
+    (( total > 0 )) || fail "The source has no eligible files. Refusing to empty the mirror."
+    recheck_volumes
+    status_line "Checking the source inventory and planning deletions"
+    plan_options=(--dry-run -r --size-only --delete --delete-excluded --stats -ii)
+    if (( modern )); then plan_options+=(--8-bit-output); fi
+    "$rsync_bin" "${plan_options[@]}" "${filters[@]}" "$item_format" \
+        "$source_volume/" "$destination/" > "$work_dir/recheck"
+    recheck_volumes
+    while IFS= read -r line; do
+        case "$line" in
+            '@.d'*|'@.f'*) mac_inventory_item "$line" ;;
+            '@*deleting'*'|'*'|'*)
+                encoded=${line#*|*|}
+                deletion_identity "$encoded"
+                printf '%s|%s\n' "$identity" "$encoded" >&6 || fail "Cannot write the deletion plan."
+                deletes=$((deletes + 1))
+                ;;
+            '@'*) fail "Source or destination changed after copying. Run a fresh preview." ;;
+            'Number of files: '*)
+                observed=${line#Number of files: }
+                observed=${observed%% *}
+                observed=${observed//,/}
+                ;;
+            'Number of deleted files: '*)
+                reported=${line#Number of deleted files: }
+                reported=${reported%% *}
+                reported=${reported//,/}
+                ;;
+        esac
+    done < "$work_dir/recheck" 5>"$work_dir/current" 6>"$work_dir/delete"
+    [[ "$observed" == "$entries" ]] || fail "Source inventory changed or is incomplete. Deletions skipped."
+    [[ "$reported" == unknown || "$reported" == "$deletes" ]] || fail "Incomplete deletion plan."
+    # Transfers and unchanged entries can arrive in different orders.
+    LC_ALL=C sort -o "$work_dir/copy" "$work_dir/copy"
+    LC_ALL=C sort "$work_dir/current" | cmp -s "$work_dir/copy" - ||
+        fail "Source inventory changed after copying. Deletions skipped."
+    if (( deletes )); then delete_planned; fi
+    if (( verbose )); then
+        end_progress
+        printf 'Number of deleted files: %s\n' "$deletes"
+    fi
+}
+
+# Run rsync again in read-only mode only when there are deletions. Read
+# the original list on stdin and the second list on descriptor 7.
 # Check the entire list before removing the first entry. Any change in
 # names, order, count or object identity aborts this pass.
 confirm_deletions() {
     local entry encoded current relative identity count=0
     local -a verify_options
-    verify_options=(--dry-run -r --delete --existing --ignore-existing --max-delete="$deletes")
+    verify_options=(--dry-run -r --delete --delete-excluded --existing --ignore-existing --max-delete="$deletes")
     if (( modern )); then verify_options+=(--8-bit-output); fi
     "$rsync_bin" "${verify_options[@]}" "${filters[@]}" "$item_format" \
         "$source_volume/" "$destination/" > "$work_dir/recheck"
@@ -1312,19 +1568,25 @@ confirm_deletions() {
 # No recursive removal. An unexpected new child makes rmdir fail safely.
 delete_planned() {
     local entry encoded relative identity target source removed=0
+    stage='checking deletions'
     status_line "Checking $deletes planned deletions"
     confirm_deletions
+    stage='removing destination-only items'
     status_line "Removing destination-only items ($deletes)"
+    if [[ "$platform" == Darwin ]] && (( verbose )); then end_progress; fi
     while IFS= read -r entry; do
         (( removed < deletes )) || fail "Deletion limit reached."
+        assert_audio_root
         encoded=${entry#*|*|}
         deletion_identity "$encoded"
         target="$destination/$relative"
+        if [[ "$platform" == Linux ]]; then target="$audio_ref/$relative"; fi
         source="$source_volume/$relative"
         if [[ -e "$source" || -L "$source" ]]; then
             if [[ -d "$source" && ! -L "$source" ]]; then relative+=/; fi
             excluded_path "$relative" || fail "Source reappeared. Refusing to delete $encoded"
         fi
+        assert_audio_root
         if [[ "$encoded" == */ ]]; then
             # Removing the planned children changes the directory's ctime.
             [[ "${entry%%|*}" == "${identity%%|*}" ]] || fail "Directory replaced: $encoded"
@@ -1334,29 +1596,67 @@ delete_planned() {
             rm -- "$target" || fail "Cannot remove file: $encoded"
         fi
         removed=$((removed + 1))
+        removed_count=$removed
+        if [[ "$platform" == Darwin ]] && (( verbose )); then printf 'deleting %s\n' "$encoded"; fi
         printf 'DELETE\t%s\n' "$encoded" >&4 || fail "Cannot record deletion of $encoded"
     done < "$work_dir/delete"
     (( removed == deletes )) || fail "Deletion pass was interrupted."
 }
 
-# Each clone is independent of the source. The sibling temporary file keeps
-# the old destination intact until the clone succeeds and has the right size.
+# Store the source and destination in one plan field. GNU stat prints
+# nanoseconds for %y and %z. One call covers both files and, on the last
+# check, the staged clone. Its length and type must also match the plan.
+# The caller owns relative and identity. No per-file work for matches.
+copy_identity() {
+    local length=$1 dst="$destination/$relative" details
+    local -a files
+    files=("$source_volume/$relative")
+    if [[ -e "$dst" || -L "$dst" ]]; then files+=("$dst"); fi
+    if [[ -n "$clone_tmp" ]]; then files+=("$clone_tmp"); fi
+    details=$(stat -c '%s:%f:%d:%i:%y:%z' -- "${files[@]}") ||
+        fail "Cannot inspect the files for $relative"
+    if [[ -n "$clone_tmp" ]]; then
+        [[ "${details##*$'\n'}" == "$length":8???:* ]] || fail "Invalid staged clone for $relative"
+        details=${details%$'\n'*}
+    fi
+    # The high hex digit 8 in %f denotes a regular file. A missing
+    # destination and an empty destination must remain distinct.
+    [[ "$details" == "$length":8???:* ]] || fail "Source size or type changed: $relative"
+    if [[ "$details" == *$'\n'* ]]; then
+        identity="${details%%$'\n'*}/${details#*$'\n'}"
+    else
+        identity="$details/missing"
+    fi
+}
+
+# Pin the parent for installation and cleanup even if audio/ is moved.
+# A staged clone must still represent the original plan immediately before
+# the atomic rename. A drift failure leaves the existing file in place.
 clone_file() {
-    local src="$source_volume/$relative" dst="$destination/$relative" size
-    clone_tmp=$(mktemp "$parent/.sync-q2.XXXXXXXX") || fail "Cannot stage a clone in $parent"
-    "$cp_bin" --reflink=always -P --preserve=mode -- "$src" "$clone_tmp" ||
+    local length=$1 expected_pair=$2 encoded=$3 identity
+    local pinned=/proc/self/fd/9
+    exec 9< "$parent" || fail "Cannot open $parent"
+    copy_identity "$length"
+    [[ "$identity" == "$expected_pair" ]] || fail "Source or destination changed before cloning: $relative"
+    assert_audio_root
+    clone_tmp=$(mktemp "$pinned/.sync-q2.XXXXXXXX") || fail "Cannot stage a clone in $parent"
+    [[ "$parent" -ef "$pinned" ]] || fail "Clone directory changed: $parent"
+    "$cp_bin" --reflink=always -P --preserve=mode -- "$source_volume/$relative" "$clone_tmp" ||
         fail "Btrfs clone failed for $relative. No deletion pass will run."
-    [[ -f "$clone_tmp" && ! -L "$clone_tmp" ]] || fail "Invalid clone of $relative"
-    size=$(stat -c '%s' "$clone_tmp") || fail "Cannot inspect the clone of $relative"
-    [[ "$size" == "$1" ]] || fail "Size changed during cloning: $relative"
-    mv -fT -- "$clone_tmp" "$dst" || fail "Cannot install $dst"
+    check_change "$encoded" validate
+    copy_identity "$length"
+    [[ "$identity" == "$expected_pair" ]] || fail "Source or destination changed during cloning: $relative"
+    assert_audio_root
+    [[ "$parent" -ef "$pinned" ]] || fail "Clone directory changed: $parent"
+    mv -fT -- "$clone_tmp" "$pinned/${relative##*/}" || fail "Cannot install $relative"
     clone_tmp=''
+    exec 9<&-
 }
 
 # On DSM a live run starts with an rsync preview. Check its totals before
 # writing anything. Finish all clones before allowing any deletions.
 apply_dsm() {
-    local record path relative parent cp_bin length done_files=0 planned=$expected
+    local record path relative parent cp_bin length expected_pair done_files=0 planned=$expected
     local start=$SECONDS last=-1 elapsed eta
     (( total > 0 )) || fail "The source has no eligible files. Refusing to empty the mirror."
     if (( planned )); then
@@ -1368,15 +1668,24 @@ apply_dsm() {
     fi
     recheck_volumes
     check_hard_links
-    if [[ ! -d "$destination" ]]; then mkdir -- "$destination"; fi
-    if (( verbose )); then printf '\nApplying the plan with Btrfs reflinks (%d files).\n' "$planned"; fi
+    ensure_audio_root
+    if (( verbose )); then
+        end_progress
+        printf 'Applying the plan with Btrfs reflinks (%d files).\n' "$planned"
+    fi
+    stage='cloning files'
     while IFS= read -r record; do
         length=${record%%|*}
+        record=${record#*|}
+        expected_pair=${record%%|*}
         path=${record#*|}
+        [[ "$record" != "$path" && -n "$path" ]] || fail "Malformed clone plan."
+        assert_audio_root
         check_change "$path" install
         if [[ "$path" == */ ]]; then continue; fi
-        clone_file "$length"
+        clone_file "$length" "$expected_pair" "$path"
         done_files=$((done_files + 1))
+        copied_count=$done_files
         if (( SECONDS != last && done_files < planned )); then
             last=$SECONDS
             format_duration elapsed "$((last - started_at))"
@@ -1393,7 +1702,10 @@ apply_dsm() {
         recheck_volumes
         delete_planned
     fi
-    if (( verbose )); then printf '\nFiles cloned: %d\n' "$done_files"; fi
+    if (( verbose )); then
+        end_progress
+        printf 'Files cloned: %d\n' "$done_files"
+    fi
 }
 
 # A hard link shares timestamps with all its other names, which might be
@@ -1408,16 +1720,33 @@ $linked"
 }
 
 set_audio_times() {
-    local linked
+    local linked tree=$destination before
+    local -a select_times
+    stage='setting timestamps'
     recheck_volumes
     [[ -d "$destination" && ! -L "$destination" ]] || fail "Missing audio directory: $destination"
     status_line "Setting access and modification times on audio/ and its contents"
-    # A link might have appeared after preflight. Skip it and report the
-    # incomplete pass. Process directories last so audio/ keeps its atime.
-    linked=$(find "$destination" -xdev -depth \
+    # Find already stats each entry for the link check. On a noatime
+    # volume, select only entries outside (target - 1 ns, target] for
+    # either field. Unsupported find predicates fall back to a full pass.
+    select_times=( '(' -type d -o -type f ')' )
+    if [[ "$platform" == Linux ]]; then
+        tree="$audio_ref/."
+        before="$fixed_clock 0.000000001 seconds ago"
+        if (( noatime )) && find "$work_dir" -prune -newerat "$before" -newermt "$fixed_clock" \
+                -print >/dev/null 2>&1; then
+            select_times+=( '(' -newerat "$fixed_clock" -o '!' -newerat "$before" -o
+                -newermt "$fixed_clock" -o '!' -newermt "$before" ')' )
+        fi
+    fi
+    # A link might have appeared after preflight. Skip it and report it.
+    # Process directories last so audio/ keeps its access time.
+    assert_audio_root
+    linked=$(find "$tree" -xdev -depth \
         \( -type f -links +1 -print \) -o \
-        \( -type d -o -type f \) -exec touch -c -h -a -m -t "$FIXED_TOUCH_TIME" -- {} +) ||
+        \( "${select_times[@]}" -exec touch -c -h -a -m -t "$FIXED_TOUCH_TIME" -- {} + \)) ||
         fail "The sync finished but some audio timestamps could not be set."
+    assert_audio_root
     [[ -z "$linked" ]] || fail "Hard links appeared during the sync. Timestamps skipped for:
 $linked"
 }
@@ -1434,17 +1763,32 @@ run_comparison() {
     else
         printf 'Progress estimate based on %d files (%s).\n' "$total" "$basis" >&2
     fi
+    stage='comparing the library'
     recheck_volumes
     if [[ "$platform" == Darwin && "$mode" == --apply ]]; then
         require_mac_source
         if (( set_times )); then check_hard_links; fi
+        ensure_audio_root
+        stage='copying files with rsync'
+        copied_count=unknown
     fi
-
+    # The reader runs in a pipeline. Remember its in-place line in this
+    # shell too, so a later error starts on a clean line.
+    progress_open=$terminal
     # Redirect before the command substitution so verbose output retains its
     # original terminal. The same report descriptor records completed removals.
     compare_library 3>&1 5>"$copies" 6>"$removals"
-    if [[ -n "$work_dir" ]]; then apply_dsm; fi
-    if [[ "$mode" == --apply && "$set_times" == 1 ]]; then set_audio_times; fi
+    if [[ "$mode" == --apply ]]; then
+        if [[ "$platform" == Darwin ]]; then
+            copied_count=$expected
+            stage='checking the source inventory'
+            apply_mac_deletions
+        else
+            apply_dsm
+        fi
+        if (( set_times )); then set_audio_times; fi
+        assert_audio_root
+    fi
 }
 
 finish_sync() {
