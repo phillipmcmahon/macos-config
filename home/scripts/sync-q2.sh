@@ -34,28 +34,30 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.0"
+readonly SCRIPT_VERSION="1.1"
 readonly started_at=$SECONDS
 
-# Platform paths and defaults. The Mac uses its native Bash 3.2, so keep
-# the shared code compatible with that version even with Entware on DSM.
-case "$platform" in
-    Darwin)
-        readonly source_volume=/Volumes/plexaudio
-        readonly q2_volume=/Volumes/q2
-        cache_dir=Library/Caches
-        ;;
-    Linux)
-        export PATH="/opt/bin:/opt/sbin:$PATH"
-        export LC_ALL=C
-        readonly source_volume=/volume1/plexaudio
-        readonly q2_volume=/volume1/q2
-        cache_dir=.cache
-        ;;
-esac
-readonly destination="$q2_volume/audio"
-# Local time for both touch and verification, in YYYYMMDDhhmm.SS format.
-readonly FIXED_TOUCH_TIME="197711040412.17"
+configure_platform() {
+    # Platform paths and defaults. The Mac uses its native Bash 3.2, so keep
+    # the shared code compatible with that version even with Entware on DSM.
+    case "$platform" in
+        Darwin)
+            readonly source_volume=/Volumes/plexaudio
+            readonly q2_volume=/Volumes/q2
+            cache_dir=Library/Caches
+            ;;
+        Linux)
+            export PATH="/opt/bin:/opt/sbin:$PATH"
+            export LC_ALL=C
+            readonly source_volume=/volume1/plexaudio
+            readonly q2_volume=/volume1/q2
+            cache_dir=.cache
+            ;;
+    esac
+    readonly destination="$q2_volume/audio"
+    # Local time for both touch and verification, in YYYYMMDDhhmm.SS format.
+    readonly FIXED_TOUCH_TIME="197711040412.17"
+}
 
 usage() {
     cat <<EOF
@@ -91,7 +93,9 @@ of excluded items inside audio/ on --apply, including audio/exclude/.
 After each successful apply, set access and modification times on audio/
 itself and all its regular files and directories, even if unchanged.
 The local time is 4 November 1977 at 04:12:17. Skip this step on exFAT.
-Previews never run touch. Symlinks are skipped.
+Previews never run touch. Reads may still update access times, especially
+for directories. Symlinks are skipped. Multiply linked files block retiming.
+Both platforms refuse an apply with no eligible source files.
 
 Both methods ignore modification times and include unchanged files in
 progress. Size-only estimates use entry and file counts. Checksum estimates
@@ -101,9 +105,8 @@ so it can pause during a large file. ETA excludes any final write or cleanup.
 
 Each successful sync or preview saves the file count, entry count
 and exact regular-file bytes in ~/$cache_dir/sync-q2.last-count.
-There is no preliminary scan. Before the first byte total is saved, checksum
-estimates use the previous rounded report of 769 GB. Dry runs leave both
-volumes unchanged.
+There is no preliminary count. Before the first byte total is saved, checksum
+estimates use the previous rounded report of 769 GB.
 EOF
     if [[ "$platform" == Linux ]]; then
         cat <<'EOF'
@@ -112,9 +115,8 @@ On Synology, the script starts /opt/bin/bash automatically. Syncing needs
 rsync and GNU cp, mv and stat. Both shares must exist on the same
 Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
-changed files with cp --reflink=always, then runs a deletion-only pass
-if needed. An empty source blocks an apply. A preview cannot verify
-clone support because it leaves both shares unchanged.
+changed files with cp --reflink=always and rechecks planned deletions
+before removing only those paths. A preview cannot test clone support.
 EOF
     fi
 }
@@ -126,56 +128,59 @@ fail() {
     exit 1
 }
 
-if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
-    usage
-    exit 0
-fi
+parse_options() {
+    local option
+    if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
+        usage
+        exit 0
+    fi
 
-# Parse options before checking mounts. An empty mode is a dry run.
-mode=
-comparison=
-verbose=0
-for option in "$@"; do
-    case "$option" in
-        --version)
-            if (( $# != 1 )); then
-                printf 'Use --version on its own.\n' >&2
+    # Parse options before checking mounts. An empty mode is a dry run.
+    mode=
+    comparison=
+    verbose=0
+    for option in "$@"; do
+        case "$option" in
+            --version)
+                if (( $# != 1 )); then
+                    printf 'Use --version on its own.\n' >&2
+                    exit 2
+                fi
+                printf 'sync-q2.sh %s\n' "$SCRIPT_VERSION"
+                exit 0
+                ;;
+            --verify-timestamps)
+                mode=$option
+                (( $# == 1 )) || fail "Use --verify-timestamps on its own."
+                ;;
+            --verbose|-v)
+                verbose=1
+                ;;
+            --dry-run|--apply)
+                if [[ -n "$mode" ]]; then
+                    printf 'Cannot use %s after %s. Choose one run mode.\n' "$option" "$mode" >&2
+                    exit 2
+                fi
+                mode=$option
+                ;;
+            --size-only|--checksum)
+                if [[ -n "$comparison" ]]; then
+                    printf 'Cannot use %s after %s. Choose one comparison method.\n' "$option" "$comparison" >&2
+                    exit 2
+                fi
+                comparison=$option
+                ;;
+            *)
+                printf 'Unknown option: %s\n' "$option" >&2
+                usage >&2
                 exit 2
-            fi
-            printf 'sync-q2.sh %s\n' "$SCRIPT_VERSION"
-            exit 0
-            ;;
-        --verify-timestamps)
-            mode=$option
-            (( $# == 1 )) || fail "Use --verify-timestamps on its own."
-            ;;
-        --verbose|-v)
-            verbose=1
-            ;;
-        --dry-run|--apply)
-            if [[ -n "$mode" ]]; then
-                printf 'Cannot use %s after %s. Choose one run mode.\n' "$option" "$mode" >&2
-                exit 2
-            fi
-            mode=$option
-            ;;
-        --size-only|--checksum)
-            if [[ -n "$comparison" ]]; then
-                printf 'Cannot use %s after %s. Choose one comparison method.\n' "$option" "$comparison" >&2
-                exit 2
-            fi
-            comparison=$option
-            ;;
-        *)
-            printf 'Unknown option: %s\n' "$option" >&2
-            usage >&2
-            exit 2
-            ;;
-    esac
-done
-if [[ -z "$comparison" ]]; then
-    comparison=--size-only
-fi
+                ;;
+        esac
+    done
+    if [[ -z "$comparison" ]]; then
+        comparison=--size-only
+    fi
+}
 
 # An unmounted volume can leave an ordinary directory under /Volumes.
 # Use the native macOS stat even when GNU coreutils is first on PATH.
@@ -250,10 +255,47 @@ check_dsm() {
     mount_ids="$device:$root_id:$src_mount:$dst_mount:$src_inode:$dst_inode"
 }
 
+# A second volume can be mounted inside audio/ even when audio/ itself
+# belongs to the Q2. Match whole paths, including on case-insensitive cards.
+check_mac_mounts() (
+    local mount_bin=/sbin/mount mounts line
+    [[ -x "$mount_bin" ]] || mount_bin=/bin/mount
+    mounts=$("$mount_bin") || fail "Cannot read the mount table."
+    [[ -n "$mounts" ]] || fail "The mount table is empty."
+    shopt -s nocasematch
+    while IFS= read -r line; do
+        case "$line" in
+            *" on $destination/"*|*" on $destination ("*|*" on $destination type "*|*" on $destination")
+                fail "Unexpected mount at or inside $destination" ;;
+        esac
+    done <<< "$mounts"
+)
+
+# Stop at the first regular file rsync can include. Only the top-level
+# exclude directory is skipped. A regular file called exclude is eligible.
+mac_has_file() {
+    local path
+    for path in "$1"/*; do
+        [[ ! -L "$path" ]] || continue
+        if [[ -f "$path" ]]; then return 0; fi
+        if [[ -d "$path" && "$path" != "$source_volume/exclude" ]] && mac_has_file "$path"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+require_mac_source() (
+    unset GLOBIGNORE
+    shopt -s dotglob nullglob
+    mac_has_file "$source_volume" || fail "The source has no eligible files. Refusing to empty the mirror."
+)
+
 check_volumes() {
     local parent_id destination_id
     mount_ids=''
     if [[ "$platform" == Darwin ]]; then
+        check_mac_mounts
         parent_id=$(device_id /Volumes)
         source_id=$(volume_id "$source_volume")
         q2_id=$(volume_id "$q2_volume")
@@ -288,7 +330,7 @@ recheck_volumes() {
 
 # An ordinary directory walk can update the very access times we check.
 # Only the standalone NAS check needs Python. Never fall back to find.
-if [[ "$mode" == --verify-timestamps ]]; then
+verify_timestamps() {
     [[ "$platform" == Linux ]] || fail "Run --verify-timestamps on the Synology NAS. The exFAT card cannot store 1977."
     check_volumes
     [[ -d "$destination" ]] || fail "Missing audio directory: $destination"
@@ -347,68 +389,65 @@ except (OSError, ValueError, OverflowError, RecursionError) as exc:
     sys.exit(2)
 sys.exit(1 if mismatched else 0)
 PY
-fi
-
-check_volumes
-original_ids="$source_id:$q2_id:$mount_ids"
-
-# DSM checks Btrfs above. On a Mac, identify the Q2 mount before
-# attempting any timestamp changes. exFAT cannot represent 1977.
-set_times=1
-printf -v time_label '%s-%s-%s %s:%s:%s local time on apply (including audio/)' \
-    "${FIXED_TOUCH_TIME:0:4}" "${FIXED_TOUCH_TIME:4:2}" "${FIXED_TOUCH_TIME:6:2}" \
-    "${FIXED_TOUCH_TIME:8:2}" "${FIXED_TOUCH_TIME:10:2}" "${FIXED_TOUCH_TIME:13:2}"
-if [[ "$platform" == Darwin ]]; then
-    volume_info=$(LC_ALL=C /usr/sbin/diskutil info "$q2_volume" 2>/dev/null || true)
-    fs_pattern='(File System Personality|Type \(Bundle\)):[[:blank:]]*([^[:space:]]+)'
-    if [[ "$volume_info" =~ $fs_pattern ]]; then
-        case "${BASH_REMATCH[2]}" in
-            [Ee][Xx][Ff][Aa][Tt]) set_times=0; time_label='Skipped on exFAT' ;;
-        esac
-    else
-        set_times=0
-        time_label='Skipped because the Q2 filesystem could not be identified'
-    fi
-fi
-
-rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
-# Use identical rules for the preview, live Mac sync and DSM deletion pass.
-# The leading slash anchors exclude/ at the source root. --delete-excluded
-# removes stale copies in audio/ without deleting anything from plexaudio/.
-filters=(--delete-excluded '--exclude=/exclude/')
-if [[ "$platform" == Linux ]]; then
-    filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
-fi
-options=(-rvh "$comparison" --delete "${filters[@]}" --stats)
-
-# Track only temporary files owned by this run. A completed clone or
-# published report has already been renamed, so cleanup leaves it intact.
-plan=''
-clone_tmp=''
-log_tmp=''
-log_path=''
-cleanup() {
-    if [[ -n "$clone_tmp" ]]; then rm -f -- "$clone_tmp"; fi
-    if [[ -n "$plan" ]]; then rm -f -- "$plan"; fi
-    if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
-if [[ "$mode" != --apply ]]; then
-    options+=(--dry-run)
-    printf 'DRY RUN  No source or destination files will be changed.\n'
-elif [[ "$platform" == Linux ]]; then
-    # Only the planner uses --checksum. A later deletion pass never copies data.
-    options+=(--dry-run)
-    plan=$(mktemp /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private change list."
-    printf 'APPLY  Planning with rsync, then cloning changed files before deletions.\n'
-else
-    printf 'APPLY  Copying files and deleting destination-only items.\n'
-fi
-printf 'Source       %s/\nDestination  %s/\nComparison   %s\n' \
-    "$source_volume" "$destination" "$comparison"
-printf 'Timestamps   %s\n\n' "$time_label"
+
+configure_timestamps() {
+    local volume_info fs_pattern
+    # DSM checks Btrfs above. On a Mac, identify the Q2 mount before
+    # attempting any timestamp changes. exFAT cannot represent 1977.
+    set_times=1
+    printf -v time_label '%s-%s-%s %s:%s:%s local time on apply (including audio/)' \
+        "${FIXED_TOUCH_TIME:0:4}" "${FIXED_TOUCH_TIME:4:2}" "${FIXED_TOUCH_TIME:6:2}" \
+        "${FIXED_TOUCH_TIME:8:2}" "${FIXED_TOUCH_TIME:10:2}" "${FIXED_TOUCH_TIME:13:2}"
+    if [[ "$platform" == Darwin ]]; then
+        volume_info=$(LC_ALL=C /usr/sbin/diskutil info "$q2_volume" 2>/dev/null || true)
+        fs_pattern='(File System Personality|Type \(Bundle\)):[[:blank:]]*([^[:space:]]+)'
+        if [[ "$volume_info" =~ $fs_pattern ]]; then
+            case "${BASH_REMATCH[2]}" in
+                [Ee][Xx][Ff][Aa][Tt]) set_times=0; time_label='Skipped on exFAT' ;;
+                [Mm][Ss]-[Dd][Oo][Ss]*|[Ff][Aa][Tt]*) set_times=0; time_label='Skipped on FAT' ;;
+            esac
+        else
+            set_times=0
+            time_label='Skipped because the Q2 filesystem could not be identified'
+        fi
+    fi
+}
+
+# Use a private directory for live DSM plans. No cache, reports or working
+# files are initialised for --verify-timestamps, --help or --version.
+setup_run() {
+    work_dir=''
+    clone_tmp=''
+    log_tmp=''
+    cache_tmp=''
+    log_path=''
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    if [[ "$mode" != --apply ]]; then
+        printf 'DRY RUN  No copies, deletions or timestamp writes. Reads may update access times.\n'
+    elif [[ "$platform" == Linux ]]; then
+        work_dir=$(mktemp -d /tmp/sync-q2.XXXXXXXX) || fail "Cannot create a private plan directory."
+        printf 'APPLY  Planning with rsync, then cloning changed files before deletions.\n'
+    else
+        printf 'APPLY  Copying files and deleting destination-only items.\n'
+    fi
+    printf 'Source       %s/\nDestination  %s/\nComparison   %s\n' \
+        "$source_volume" "$destination" "$comparison"
+    printf 'Timestamps   %s\n\n' "$time_label"
+}
+
+cleanup() {
+    local path
+    for path in "$clone_tmp" "$log_tmp" "$cache_tmp"; do
+        if [[ -n "$path" ]]; then rm -f -- "$path"; fi
+    done
+    if [[ -n "$work_dir" ]]; then
+        rm -f -- "$work_dir/copy" "$work_dir/delete" "$work_dir/recheck"
+        rmdir -- "$work_dir"
+    fi
+}
 
 # Use the shell clock and keep hours above 24 for long checksum runs.
 format_duration() {
@@ -417,16 +456,20 @@ format_duration() {
     printf -v "$1" '%02d:%02d:%02d' "$((seconds / 3600))" "$((seconds / 60 % 60))" "$((seconds % 60))"
 }
 
-terminal=0
-columns=150
-if [[ -t 2 ]]; then
-    terminal=1
-    columns=80
-    if dimensions=$(stty size <&2 2>/dev/null); then
-        width=${dimensions##* }
-        if [[ "$width" =~ ^[1-9][0-9]*$ ]]; then columns=$width; fi
+setup_terminal() {
+    local dimensions width
+    terminal=0
+    columns=150
+    if [[ -t 2 ]]; then
+        terminal=1
+        columns=80
+        if dimensions=$(stty size <&2 2>/dev/null); then
+            width=${dimensions##* }
+            if [[ "$width" =~ ^[1-9][0-9]*$ ]]; then columns=$width; fi
+        fi
     fi
-fi
+    perl_bin=$(type -P perl || true)
+}
 
 # Write the replacement text before erasing the tail. Clearing first can
 # leave a visibly blank line between writes over an SSH connection.
@@ -442,7 +485,6 @@ status_line() {
 # A large file can keep rsync quiet for minutes. Add a timer event on idle
 # terminals without interrupting a partial line in the macOS Bash 3.2 reader.
 # Without Perl the clock still updates with each progress report.
-perl_bin=$(type -P perl || true)
 progress_events() {
     if (( ! terminal )) || [[ -z "$perl_bin" ]] || ! "$perl_bin" -Mstrict -e 1 2>/dev/null; then
         cat
@@ -470,14 +512,6 @@ progress_events() {
     '
 }
 
-# The original report was rounded by rsync -h. These defaults and the
-# cache affect only the display, never rsync's comparison or delete list.
-total=28339
-entries=30359
-total_bytes=769000000000
-basis='last known file count'
-byte_basis='previous report, rounded'
-count_cache=
 valid_count() {
     [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]
 }
@@ -487,56 +521,66 @@ valid_bytes() {
     [[ "$1" =~ ^(0|[1-9][0-9]{0,14})$ ]]
 }
 
-# Cache lines hold regular files, all entries, then exact file bytes.
-# Accept older, shorter caches so an upgrade needs no extra NAS scan.
-if [[ -n "${HOME:-}" ]]; then
-    count_cache="$HOME/$cache_dir/sync-q2.last-count"
-    if [[ -f "$count_cache" && ! -L "$count_cache" && -r "$count_cache" ]]; then
-        {
-            IFS= read -r previous || previous=
-            IFS= read -r previous_entries || previous_entries=
-            IFS= read -r previous_bytes || previous_bytes=
-        } < "$count_cache"
-        if valid_count "$previous"; then
-            total=$previous
-            basis='last successful run'
-            if valid_count "$previous_entries" && (( previous_entries >= total )); then
-                entries=$previous_entries
-                if valid_bytes "$previous_bytes"; then
-                    total_bytes=$previous_bytes
-                    byte_basis='last successful run'
+load_totals() {
+    local previous previous_entries previous_bytes
+    # The original report was rounded by rsync -h. These defaults and the
+    # cache affect only the display, never rsync's comparison or delete list.
+    total=28339
+    entries=30359
+    total_bytes=769000000000
+    basis='last known file count'
+    byte_basis='previous report, rounded'
+    count_cache=
+    # Cache lines hold regular files, all entries, then exact file bytes.
+    # Accept older, shorter caches so an upgrade needs no extra NAS scan.
+    if [[ -n "${HOME:-}" ]]; then
+        count_cache="$HOME/$cache_dir/sync-q2.last-count"
+        if [[ -f "$count_cache" && ! -L "$count_cache" && -r "$count_cache" ]]; then
+            {
+                IFS= read -r previous || previous=
+                IFS= read -r previous_entries || previous_entries=
+                IFS= read -r previous_bytes || previous_bytes=
+            } < "$count_cache"
+            if valid_count "$previous"; then
+                total=$previous
+                basis='last successful run'
+                if valid_count "$previous_entries" && (( previous_entries >= total )); then
+                    entries=$previous_entries
+                    if valid_bytes "$previous_bytes"; then
+                        total_bytes=$previous_bytes
+                        byte_basis='last successful run'
+                    fi
+                else
+                    # No directory count yet. Reuse the original entry-to-file ratio.
+                    entries=$((total * 30359 / 28339))
                 fi
-            else
-                # No directory count yet. Reuse the original entry-to-file ratio.
-                entries=$((total * 30359 / 28339))
             fi
         fi
     fi
-fi
-
-# Rename a sibling temporary file so readers never see a partial count.
-save_totals() {
-    local tmp
-    [[ -n "$count_cache" && ! -L "$count_cache" ]] || return 1
-    [[ ! -e "$count_cache" || -f "$count_cache" ]] || return 1
-    [[ -d "${count_cache%/*}" ]] || mkdir -p "${count_cache%/*}" || return 1
-    tmp=$(mktemp "$count_cache.XXXXXX") || return 1
-    if ! printf '%d\n%d\n%d\n' "$total" "$entries" "$total_bytes" > "$tmp" || ! mv -f "$tmp" "$count_cache"; then
-        rm -f "$tmp"
-        return 1
-    fi
 }
 
-# Keep the reviewable path list separate from rsync's private clone plan.
-# A failed run cannot replace either of the last successful reports.
+# Stage reports and totals next to their final names. A failed sync leaves
+# the most recent successful preview, live report and totals intact.
+stage_output() {
+    local path=$1
+    [[ -n "$path" && ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
+    [[ -d "${path%/*}" ]] || mkdir -p "${path%/*}" || return 1
+    mktemp "$path.XXXXXXXX"
+}
+
+save_totals() {
+    cache_tmp=$(stage_output "$count_cache") || return 1
+    printf '%d\n%d\n%d\n' "$total" "$entries" "$total_bytes" > "$cache_tmp" || return 1
+    mv -f "$cache_tmp" "$count_cache" || return 1
+    cache_tmp=''
+}
+
 start_report() {
     local kind=dry-run
     if [[ "$mode" == --apply ]]; then kind=apply; fi
     [[ -n "$count_cache" ]] || return 1
     log_path="${count_cache%/*}/sync-q2.last-$kind.log"
-    [[ ! -L "$log_path" && ( ! -e "$log_path" || -f "$log_path" ) ]] || return 1
-    mkdir -p "${log_path%/*}" || return 1
-    log_tmp=$(mktemp "$log_path.XXXXXX") || return 1
+    log_tmp=$(stage_output "$log_path") || return 1
     printf '%s  %s  %s\nSource       %s/\nDestination  %s/\nTimestamps   %s\n\n' \
         "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$kind" "$comparison" "$source_volume" "$destination" "$time_label" > "$log_tmp"
 }
@@ -572,25 +616,6 @@ actual_counts() {
     fi
     if (( entries < total )); then entries=$total; fi
 }
-
-# Modern rsync can report unchanged files immediately. FLIST3 supplies
-# exact regular-file lengths even on a size-only pass. For checksums, use
-# the generator's numeric indices to associate unchanged files with those
-# lengths. Names can be escaped differently by the two rsync processes.
-# Keep the sender line-buffered. Let the generator report directly and
-# avoid splitting UTF-8 names into escape sequences on a shared pipe.
-scan_options=(--outbuf=L -M--msgs2stderr --8-bit-output --info=name2 --debug=FLIST3)
-if [[ "$comparison" == --checksum ]]; then
-    scan_options+=('-M--debug=FLIST0,GENR1')
-else
-    scan_options+=(-M--debug=FLIST0)
-fi
-if "$rsync_bin" "${scan_options[@]}" --version >/dev/null 2>&1; then
-    options+=("${scan_options[@]}" '--out-format=@%o|%l|%n%L')
-else
-    # Double itemisation includes unchanged files, sometimes in batches.
-    options+=(-ii '--out-format=@%i|%l|%n%L')
-fi
 
 # Format both quantities in the same decimal unit. Never round the cache.
 byte_pair() {
@@ -718,159 +743,203 @@ show_progress() {
     draw_bar 'Q2 check' Q2 "$percent" "$detail" "$pair" "Elapsed $elapsed  $eta_label $eta" "$scan" "$finished"
 }
 
-# Parse one stream for progress, the change report and the DSM clone plan.
-# stdout returns just the counters to the calling shell. File descriptor 2
-# carries progress and errors, 3 carries verbose output and 4 the report.
+# Use one item format for changed and unchanged entries. FLIST output is
+# optional and contributes only to the early NAS scan estimate. Older rsync
+# builds can still report exact lengths, totals and comparison progress.
+configure_rsync() {
+    local -a scan_options
+    rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
+    filters=(--delete-excluded '--exclude=/exclude/')
+    if [[ "$platform" == Linux ]]; then
+        filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
+    fi
+    item_format='--out-format=@%i|%l|%n%L'
+    options=(-rvh "$comparison" --delete "${filters[@]}" --stats -ii "$item_format")
+    scan_options=(--outbuf=L -M--msgs2stderr --8-bit-output -M--debug=FLIST0)
+    if [[ "$comparison" == --checksum ]]; then
+        scan_options+=(--debug=FLIST3)
+    else
+        scan_options+=(--debug=FLIST2)
+    fi
+    # Keep scan progress even if an older DSM rsync lacks --open-noatime.
+    # Directory reads can still update atime, even in a preview.
+    modern=0
+    if [[ "$platform" == Linux && "$comparison" == --checksum ]] &&
+       "$rsync_bin" "${scan_options[@]}" --open-noatime --version >/dev/null 2>&1; then
+        modern=1
+        options+=("${scan_options[@]}" --open-noatime)
+    elif "$rsync_bin" "${scan_options[@]}" --version >/dev/null 2>&1; then
+        modern=1
+        options+=("${scan_options[@]}")
+    fi
+    if [[ "$mode" != --apply || "$platform" == Linux ]]; then options+=(--dry-run); fi
+}
+
+# Only changes need path checks and reporting. For DSM apply, keep the two
+# private manifests separate from the human-readable log. A deletion goes
+# into the final log only after that exact directory entry was removed.
+record_change() {
+    local action=$1 name=$2 length=$3 relative parent identity
+    if [[ "$platform" == Linux ]]; then
+        case "$action" in
+            COPY|MKDIR)
+                check_change "$name" preflight
+                if [[ -n "$work_dir" ]]; then
+                    printf '%s|%s\n' "$length" "$name" >&5 || fail "Cannot write the clone plan."
+                fi
+                ;;
+            DELETE)
+                if [[ -n "$work_dir" ]]; then
+                    deletion_identity "$name"
+                    printf '%s|%s\n' "$identity" "$name" >&6 || fail "Cannot write the deletion plan."
+                    return
+                fi
+                ;;
+        esac
+    fi
+    printf '%s\t%s\n' "$action" "$name" >&4 || fail "Cannot write the change list."
+}
+
+# Split only the first two separators. The encoded name can contain pipes,
+# spaces and text that looks like another rsync record.
+read_item() {
+    local code=${line%%|*} tail=${line#*|} length
+    length=${tail%%|*}
+    line=${tail#*|}
+    [[ "$tail" != "$line" && -n "$line" ]] || fail "Malformed rsync item."
+    case "$code" in
+        '@*deleting'*)
+            deletes=$((deletes + 1))
+            record_change DELETE "$line" 0
+            line="deleting $line"
+            ;;
+        '@cd'*)
+            if [[ "$line" == ./ ]]; then return; fi
+            [[ "$line" == */ ]] || fail "Malformed rsync directory."
+            record_change MKDIR "$line" 0
+            ;;
+        '@>f'*|'@<f'*|'@.f'*)
+            valid_bytes "$length" || fail "Invalid length for $line"
+            checked=$((checked + 1))
+            checked_bytes=$((checked_bytes + length))
+            if [[ "$code" == '@.f'* ]]; then return; fi
+            planned=$((planned + 1))
+            record_change COPY "$line" "$length"
+            ;;
+        *) fail "Unexpected rsync item: $code" ;;
+    esac
+    print_line=$verbose
+}
+
+# The timer injects a single control byte during idle seconds. Update a
+# terminal at most once a second, or log only meaningful milestones.
+refresh_progress() {
+    local progress=$checked milestone
+    if (( terminal )); then
+        show_progress
+        last=$SECONDS
+        return
+    fi
+    if [[ "$comparison" == --checksum ]]; then progress=$checked_bytes; fi
+    milestone=$((progress * 10 / (target ? target : 1)))
+    if (( (milestone > step && milestone < 10) ||
+          (!eta_logged && progress > 0 && progress < target && SECONDS - first_check >= 2) )); then
+        show_progress
+        if (( progress > 0 && SECONDS - first_check >= 2 )); then eta_logged=1; fi
+        step=$milestone
+    fi
+}
+
+# The pipeline runs in a subshell. Descriptor 1 returns the counters, 2
+# carries progress and errors, 3 verbose output and 4 the change report.
 sync_output() {
-    local line checked=0 scanned=0 finished=0 last=-1 step=0 milestone
-    local print_line channel report='' scan_started=$SECONDS eta_logged=0 action
-    local first_check=-1 scanned_bytes=0 checked_bytes=0 scan_files=0 sized=0
-    local id length info current_size='' file_size progress=0 target=$total
-    local planned=0 expected=unknown deletes=0
-    local -a sizes
+    local line info length checked=0 scanned=0 finished=0 last step=0
+    local print_line channel report='' scan_started=$SECONDS eta_logged=0
+    local first_check=-1 scanned_bytes=0 checked_bytes=0 target=$total
+    local planned=0 expected=unknown deletes=0 reported_deletes=unknown
     if [[ "$comparison" == --checksum ]]; then target=$total_bytes; fi
     show_progress
     last=$SECONDS
     while IFS= read -r line; do
         print_line=0
-        action=''
-        file_size=
         channel=3
         case "$line" in
-            $'\001') ;;  # Idle timer tick. Refresh the clock without counting a file.
-            '[sender] make_file('*)
-                scanned=$((scanned + 1))
-                ;;
+            $'\001') ;;
+            '[sender] make_file('*) scanned=$((scanned + 1)) ;;
             '[sender] i='*)
-                # Only regular files count. Ignore directory metadata, links
-                # and any text resembling an attribute inside the filename.
                 info=${line##* mode=}
                 if [[ "$info" =~ ^010[0-7]{4}[[:space:]]len=([0-9,]+)[[:space:]]flags= ]]; then
                     length=${BASH_REMATCH[1]//,/}
-                    if valid_bytes "$length"; then
-                        scanned_bytes=$((scanned_bytes + length))
-                        scan_files=$((scan_files + 1))
-                        if [[ "$comparison" == --checksum ]]; then
-                            id=${line#*=}
-                            id=${id%% *}
-                            if valid_count "$id"; then sizes[id]=$length; fi
-                        fi
-                    fi
-                fi
-                ;;
-            'recv_generator('*')')
-                # Match the receiver's file index to the sender's byte count.
-                # An unchanged-file message gives a name but omits the length.
-                id=${line##*,}
-                id=${id%)}
-                current_size=
-                if valid_count "$id"; then
-                    current_size=${sizes[id]-}
-                    unset "sizes[$id]"
-                    if [[ -n "$current_size" ]] && (( first_check < 0 )); then first_check=$SECONDS; fi
+                    if valid_bytes "$length"; then scanned_bytes=$((scanned_bytes + length)); fi
                 fi
                 ;;
             '[sender] expand file_list '*|'[sender] flist'*|'send_file_list done'|\
-            'sending incremental file list'|'file list sent'|'generator starting pid='*|'generate_files '*) continue ;;
-            '@.d'*) continue ;;
-            '@del.|'*|'@*deleting'*)
-                deletes=$((deletes + 1))
-                line=${line#*|*|}
-                action=DELETE
-                print_line=$verbose
+            'sending incremental file list'|'file list sent') continue ;;
+            '@.d'*)
+                if (( first_check < 0 )); then first_check=$SECONDS; fi
+                continue
                 ;;
-            '@send|'*|'@recv|'*|'@>f'*|'@<f'*|'@cd'*|'@.f'*)
-                # %l is the exact source length. Leave any | in the name alone.
-                if [[ "$line" != '@.f'* ]]; then print_line=1; fi
-                line=${line#*|}
-                length=${line%%|*}
-                line=${line#*|}
-                if [[ "$print_line" == 1 && "$line" != ./ ]]; then
-                    if [[ -n "$plan" ]]; then
-                        valid_bytes "$length" || fail "Invalid size in the rsync change list."
-                        printf '%s|%s\n' "$length" "$line" >> "$plan" || fail "Cannot save the change list."
-                    fi
-                    if [[ "$line" != */ ]]; then planned=$((planned + 1)); fi
-                fi
-                if [[ "$line" != */ ]]; then
-                    checked=$((checked + 1))
-                    if valid_bytes "$length"; then file_size=$length; fi
-                fi
-                if (( print_line )); then
-                    if [[ "$line" == */ ]]; then action=MKDIR; else action=COPY; fi
-                    print_line=$verbose
-                fi
-                ;;
-            *' is uptodate'|*' is up to date')
-                checked=$((checked + 1))
-                file_size=$current_size
-                current_size=
+            '@'*'|'*'|'*)
+                if (( first_check < 0 )); then first_check=$scan_started; fi
+                read_item
                 ;;
             'Number of files: '*)
                 report=${line#Number of files: }
-                print_line=1
                 finished=1
+                print_line=1
                 ;;
             'Number of regular files transferred: '*|'Number of files transferred: '*)
                 expected=${line##* }
                 expected=${expected//,/}
-                if ! valid_count "$expected"; then expected=unknown; fi
+                print_line=1
+                ;;
+            'Number of deleted files: '*)
+                reported_deletes=${line#Number of deleted files: }
+                reported_deletes=${reported_deletes%% *}
+                reported_deletes=${reported_deletes//,/}
                 print_line=1
                 ;;
             'skipping non-regular file '*)
-                action=SKIP
+                record_change SKIP "$line" 0
                 print_line=$verbose
                 ;;
             'created directory '*|'sending file list'*) print_line=$verbose ;;
-            'rsync:'*|'rsync error:'*|'rsync warning:'*)
-                print_line=1
-                channel=2
-                ;;
+            'rsync:'*|'rsync error:'*|'rsync warning:'*) print_line=1; channel=2 ;;
             *)
                 print_line=1
                 if (( ! finished )) && [[ -n "$line" ]]; then channel=2; fi
                 ;;
         esac
-        if [[ -n "$action" ]]; then
-            printf '%s\t%s\n' "$action" "$line" >&4 || fail "Cannot write the change list."
-            if [[ "$action" == DELETE ]]; then line="deleting $line"; fi
-        fi
-        if [[ -n "$file_size" ]]; then
-            checked_bytes=$((checked_bytes + file_size))
-            sized=$((sized + 1))
-        fi
-        if (( checked > 0 && first_check < 0 )); then first_check=$scan_started; fi
         if (( print_line && (verbose || channel == 2) )); then
-            if (( terminal && ! finished )) && [[ "$channel" == 2 || -t 1 ]]; then printf '\r\033[K' >&2; fi
+            if (( terminal )) && [[ -t "$channel" ]]; then printf '\r\033[K' >&2; fi
             printf '%s\n' "$line" >&"$channel"
         fi
-        if (( finished )); then continue; fi
-        if [[ -z "$line" ]]; then
-            finished=1
-        elif (( terminal )); then
-            if (( SECONDS != last )); then
-                show_progress
-                last=$SECONDS
-            fi
-        else
-            # Log each 10% milestone in the same units used by the ETA.
-            if [[ "$comparison" == --checksum ]]; then progress=$checked_bytes; else progress=$checked; fi
-            milestone=$((progress * 10 / (target ? target : 1)))
-            if (( (milestone > step && milestone < 10) ||
-                  (!eta_logged && progress > 0 && progress < target && SECONDS - first_check >= 2) )); then
-                show_progress
-                if (( progress > 0 && SECONDS - first_check >= 2 )); then eta_logged=1; fi
-                step=$milestone
-            fi
-        fi
+        if [[ -z "$line" ]]; then finished=1; fi
+        if (( ! finished && (!terminal || SECONDS != last) )); then refresh_progress; fi
     done
-    if [[ -z "$plan" && "$expected" == unknown ]]; then expected=$planned; fi
-    printf '%s %s %s %s %s %s %s %s %s %s\n' "$checked" "$scanned" "$scan_files" "$scanned_bytes" \
-        "$sized" "$checked_bytes" "$planned" "$expected" "$deletes" "$report"
+    printf '%s %s %s %s %s %s %s %s\n' "$checked" "$scanned" "$checked_bytes" \
+        "$planned" "$expected" "$deletes" "$reported_deletes" "$report"
 }
 
-# rsync encodes control bytes and ambiguous backslashes as \#ooo. Decode
-# exactly those sequences once. A name is never executed as shell code.
+# Keep the reader next to the summary writer. Check completeness only
+# after the pipeline succeeds so a failed rsync retains its exit status.
+compare_library() {
+    local result report planned reported_deletes
+    result=$("$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1 |
+        progress_events | sync_output)
+    read -r checked scanned checked_bytes planned expected deletes reported_deletes report <<< "$result"
+    if [[ "$reported_deletes" != unknown && "$reported_deletes" != "$deletes" ]]; then
+        fail "The rsync deletion list is incomplete."
+    fi
+    if [[ "$expected" == unknown && -z "$work_dir" ]]; then expected=$planned; fi
+    [[ "$planned" == "$expected" && -n "$report" ]] || fail "The rsync change list is incomplete."
+    actual_counts "$report"
+    [[ "$checked" == "$total" ]] || fail "The number of files checked does not match the rsync list."
+    total_bytes=$checked_bytes
+}
+
+# rsync escapes control bytes and ambiguous backslashes as \#ooo. Decode
+# once, then reject unsafe components before using any name on disk.
 decode_path() {
     local encoded=$1 escape='\\#([0-3][0-7][0-7])' match octet byte
     relative=''
@@ -884,15 +953,26 @@ decode_path() {
     done
     relative+="$encoded"
     case "/$relative/" in
-        *'//'*|*'/../'*|*'/./'*|'/exclude/'*|*'/@eaDir/'*|'/#recycle/'*|'/#snapshot/'*)
-            fail "Unsafe or excluded path in the change list: $1" ;;
+        *'//'*|*'/../'*|*'/./'*) fail "Unsafe path in the change list: $1" ;;
     esac
 }
 
-# Walk each directory component, rejecting links even when the final file
-# does not exist. Handle empty folders too. The Q2 share itself must exist.
-prepare_parent() {
-    local rest=$1 part src=$source_volume
+# Keep the final slash only for directories. A file named "exclude" is valid.
+excluded_path() {
+    case "/$1" in
+        '/exclude/'*|*'/@eaDir/'*|'/#recycle/'*|'/#snapshot/'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Preflight every DSM change while reading rsync output. Repeat these tests
+# at installation time because a checksum scan can run for several hours.
+check_change() {
+    local encoded=$1 phase=$2 rest part src=$source_volume dst
+    decode_path "${encoded%/}"
+    rest=$relative
+    if [[ "$encoded" == */ ]]; then rest+=/; fi
+    if excluded_path "$rest"; then fail "Excluded path in the copy plan: $encoded"; fi
     parent=$destination
     while [[ "$rest" == */* ]]; do
         part=${rest%%/*}
@@ -900,19 +980,102 @@ prepare_parent() {
         parent="$parent/$part"
         src="$src/$part"
         [[ -d "$src" && ! -L "$src" ]] || fail "Source directory changed: $src"
-        [[ ! -L "$parent" ]] || fail "Refusing a symbolic link at $parent"
-        if [[ ! -d "$parent" ]]; then
+        [[ ! -L "$parent" && ( ! -e "$parent" || -d "$parent" ) ]] ||
+            fail "Expected a directory at $parent. Resolve the collision before syncing."
+        if [[ "$phase" == install && ! -d "$parent" ]]; then
             mkdir -- "$parent" || fail "Cannot create $parent"
         fi
     done
+    if [[ -n "$rest" ]]; then
+        dst="$parent/$rest"
+        [[ -f "$src/$rest" && ! -L "$src/$rest" ]] || fail "Source file changed: $relative"
+        [[ ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] ||
+            fail "Expected a regular file at $dst. Resolve the collision before syncing."
+    fi
+}
+
+# Save the identity of the directory entry itself, including a link if the
+# link is stale. A parent link could redirect this operation outside audio/.
+deletion_identity() {
+    local encoded=$1 ancestor target
+    decode_path "${encoded%/}"
+    target="$destination/$relative"
+    ancestor=${target%/*}
+    while :; do
+        [[ ! -L "$ancestor" && -d "$ancestor" ]] || fail "Unsafe deletion parent: $ancestor"
+        [[ "$ancestor" != "$destination" ]] || break
+        ancestor=${ancestor%/*}
+    done
+    if [[ "$encoded" == */ ]]; then
+        [[ ! -L "$target" && -d "$target" ]] || fail "Directory changed: $target"
+    elif [[ ! -L "$target" && -d "$target" ]]; then
+        fail "File became a directory: $target"
+    fi
+    # GNU stat does not follow symlinks unless -L is specified. ctime catches
+    # a replacement that reused the same inode between planning and deletion.
+    identity=$(stat -c '%d:%i:%f|%z' -- "$target") || fail "Cannot identify $target"
+    [[ "${identity%%:*}" == "$q2_id" ]] || fail "Refusing to cross a filesystem at $target"
+}
+
+# Run rsync a second time in read-only mode only when there are deletions.
+# Check the entire list before removing the first entry. Any change in
+# names, order, count or object identity aborts this pass.
+confirm_deletions() {
+    local entry encoded current relative identity count=0
+    local -a verify_options
+    verify_options=(--dry-run -r --delete --existing --ignore-existing --max-delete="$deletes")
+    if (( modern )); then verify_options+=(--8-bit-output); fi
+    "$rsync_bin" "${verify_options[@]}" "${filters[@]}" "$item_format" \
+        "$source_volume/" "$destination/" > "$work_dir/recheck"
+    recheck_volumes
+    [[ $(wc -l < "$work_dir/recheck") -eq "$deletes" ]] || fail "The number of deletions changed."
+    while IFS= read -r entry; do
+        encoded=${entry#*|*|}
+        IFS= read -r current <&7 || fail "The deletion list became shorter. Run a fresh preview."
+        [[ "$current" == '@*deleting'*'|'*'|'* && "${current#*|*|}" == "$encoded" ]] ||
+            fail "The deletion list changed. Run a fresh preview."
+        deletion_identity "$encoded"
+        [[ "$entry" == "$identity|$encoded" ]] || fail "Deletion target changed: $encoded"
+        count=$((count + 1))
+    done < "$work_dir/delete" 7< "$work_dir/recheck"
+    (( count == deletes )) || fail "Incomplete deletion plan."
+}
+
+# Delete only entries from the first plan, in rsync's child-first order.
+# No recursive removal. An unexpected new child makes rmdir fail safely.
+delete_planned() {
+    local entry encoded relative identity target source removed=0
+    status_line "Checking $deletes planned deletions"
+    confirm_deletions
+    status_line "Removing destination-only items ($deletes)"
+    while IFS= read -r entry; do
+        (( removed < deletes )) || fail "Deletion limit reached."
+        encoded=${entry#*|*|}
+        deletion_identity "$encoded"
+        target="$destination/$relative"
+        source="$source_volume/$relative"
+        if [[ -e "$source" || -L "$source" ]]; then
+            if [[ -d "$source" && ! -L "$source" ]]; then relative+=/; fi
+            excluded_path "$relative" || fail "Source reappeared. Refusing to delete $encoded"
+        fi
+        if [[ "$encoded" == */ ]]; then
+            # Removing the planned children changes the directory's ctime.
+            [[ "${entry%%|*}" == "${identity%%|*}" ]] || fail "Directory replaced: $encoded"
+            rmdir -- "$target" || fail "Cannot remove empty directory: $encoded"
+        else
+            [[ "$entry" == "$identity|$encoded" ]] || fail "File replaced: $encoded"
+            rm -- "$target" || fail "Cannot remove file: $encoded"
+        fi
+        removed=$((removed + 1))
+        printf 'DELETE\t%s\n' "$encoded" >&4 || fail "Cannot record deletion of $encoded"
+    done < "$work_dir/delete"
+    (( removed == deletes )) || fail "Deletion pass was interrupted."
 }
 
 # Each clone is independent of the source. The sibling temporary file keeps
 # the old destination intact until the clone succeeds and has the right size.
 clone_file() {
     local src="$source_volume/$relative" dst="$destination/$relative" size
-    [[ -f "$src" && ! -L "$src" ]] || fail "Source file changed: $src"
-    [[ ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || fail "Unexpected file type at $dst"
     clone_tmp=$(mktemp "$parent/.sync-q2.XXXXXXXX") || fail "Cannot stage a clone in $parent"
     "$cp_bin" --reflink=always -P --preserve=mode -- "$src" "$clone_tmp" ||
         fail "Btrfs clone failed for $relative. No deletion pass will run."
@@ -926,10 +1089,8 @@ clone_file() {
 # On DSM a live run starts with an rsync preview. Check its totals before
 # writing anything. Finish all clones before allowing any deletions.
 apply_dsm() {
-    local record path relative parent cp_bin length done_files=0
+    local record path relative parent cp_bin length done_files=0 planned=$expected
     local start=$SECONDS last=-1 elapsed eta
-    [[ "$planned" == "$expected" && "$checked" == "$total" ]] ||
-        fail "The rsync change list is incomplete. No changes applied."
     (( total > 0 )) || fail "The source has no eligible files. Refusing to empty the mirror."
     if (( planned )); then
         cp_bin=$(type -P cp) || fail "Install GNU cp with --reflink support."
@@ -939,17 +1100,14 @@ apply_dsm() {
             fail "Install the Entware coreutils-mv package for mv -T support."
     fi
     recheck_volumes
+    check_hard_links
     if [[ ! -d "$destination" ]]; then mkdir -- "$destination"; fi
     if (( verbose )); then printf '\nApplying the plan with Btrfs reflinks (%d files).\n' "$planned"; fi
     while IFS= read -r record; do
         length=${record%%|*}
         path=${record#*|}
-        decode_path "${path%/}"
-        if [[ "$path" == */ ]]; then
-            prepare_parent "$relative/"
-            continue
-        fi
-        prepare_parent "$relative"
+        check_change "$path" install
+        if [[ "$path" == */ ]]; then continue; fi
         clone_file "$length"
         done_files=$((done_files + 1))
         if (( SECONDS != last && done_files < planned )); then
@@ -962,82 +1120,101 @@ apply_dsm() {
             draw_bar 'Btrfs clones' Clone "$((done_files * 1000 / planned))" \
                 "$done_files/$planned files" "$done_files/$planned" "Elapsed $elapsed  ETA $eta" '' 0
         fi
-    done < "$plan"
+    done < "$work_dir/copy"
     (( done_files == planned )) || fail "The clone list was interrupted. Deletions skipped."
-    recheck_volumes
     if (( deletes )); then
-        # --existing skips new files and --ignore-existing skips existing
-        # files. Cap deletions at the preview count if the tree has changed.
-        status_line "Removing destination-only items ($deletes)"
-        "$rsync_bin" -r --delete --delete-delay --existing --ignore-existing \
-            --max-delete="$deletes" "${filters[@]}" "$source_volume/" "$destination/"
+        recheck_volumes
+        delete_planned
     fi
     if (( verbose )); then printf '\nFiles cloned: %d\n' "$done_files"; fi
 }
 
+# A hard link shares timestamps with all its other names, which might be
+# outside audio/. Refuse to change shared metadata, including on a no-op sync.
+check_hard_links() {
+    local linked
+    [[ -d "$destination" ]] || return 0
+    linked=$(find "$destination" -xdev -type f -links +1 -print) ||
+        fail "Could not check for hard links in $destination"
+    [[ -z "$linked" ]] || fail "Cannot set timestamps on multiply linked files. Resolve these links first:
+$linked"
+}
+
 set_audio_times() {
-    # Walk the destination after all writes and deletions. Depth-first
-    # order leaves audio/ last. Do not follow links or recreate missing files.
+    local linked
     recheck_volumes
     [[ -d "$destination" && ! -L "$destination" ]] || fail "Missing audio directory: $destination"
     status_line "Setting access and modification times on audio/ and its contents"
-    if ! find "$destination" -xdev -depth \( -type d -o -type f \) \
-        -exec touch -c -h -a -m -t "$FIXED_TOUCH_TIME" -- {} +; then
+    # A link might have appeared after preflight. Skip it and report the
+    # incomplete pass. Process directories last so audio/ keeps its atime.
+    linked=$(find "$destination" -xdev -depth \
+        \( -type f -links +1 -print \) -o \
+        \( -type d -o -type f \) -exec touch -c -h -a -m -t "$FIXED_TOUCH_TIME" -- {} +) ||
         fail "The sync finished but some audio timestamps could not be set."
-    fi
+    [[ -z "$linked" ]] || fail "Hard links appeared during the sync. Timestamps skipped for:
+$linked"
 }
 
-# Run the comparison. A missing report is recoverable, but a changed
-# mount must stop the run before rsync sees either path.
-if ! start_report; then
-    if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; log_tmp=''; fi
-    printf 'Warning: cannot save the change list. Use --verbose for details.\n' >&2
-fi
-recheck_volumes
-if [[ "$comparison" == --checksum ]]; then
-    byte_pair 0 "$total_bytes"
-    printf 'Progress estimate based on %s (%s). File count estimate %d.\n' "${pair#*/}" "$byte_basis" "$total" >&2
-else
-    printf 'Progress estimate based on %d files (%s).\n' "$total" "$basis" >&2
-fi
+run_comparison() {
+    local pair copies=/dev/null removals=/dev/null
+    if [[ -n "$work_dir" ]]; then
+        copies="$work_dir/copy"
+        removals="$work_dir/delete"
+    fi
+    if [[ "$comparison" == --checksum ]]; then
+        byte_pair 0 "$total_bytes"
+        printf 'Progress estimate based on %s (%s). File count estimate %d.\n' "${pair#*/}" "$byte_basis" "$total" >&2
+    else
+        printf 'Progress estimate based on %d files (%s).\n' "$total" "$basis" >&2
+    fi
+    recheck_volumes
+    if [[ "$platform" == Darwin && "$mode" == --apply ]]; then
+        require_mac_source
+        if (( set_times )); then check_hard_links; fi
+    fi
 
-# Trailing slashes mirror the contents of plexaudio/ directly into audio/.
-# Pipefail prevents a failed or interrupted sync from reporting success or
-# replacing the last good cache, even if rsync has already printed its stats.
-{
-    result=$("$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1 |
-        progress_events | sync_output)
-} 3>&1 4>>"${log_tmp:-/dev/null}"
-read -r checked scanned scan_files scanned_bytes sized checked_bytes planned expected deletes report <<< "$result"
-actual_counts "$report"
-# A sender list is authoritative. Older rsync supplies the same information
-# in itemised output. Never substitute the rounded "Total file size" value.
-if (( scan_files == total )); then
-    total_bytes=$scanned_bytes
-elif (( sized == total )); then
-    total_bytes=$checked_bytes
-else
-    if [[ -n "$plan" ]]; then fail "Incomplete rsync file lengths. No changes applied."; fi
-    total_bytes=''
-fi
-if [[ -n "$plan" ]]; then apply_dsm; fi
-if [[ "$mode" == --apply && "$set_times" == 1 ]]; then set_audio_times; fi
-if [[ -z "$total_bytes" ]]; then
-    printf 'Warning: rsync completed but reported incomplete file lengths. Cache unchanged.\n' >&2
-    exit 0
-fi
-checked=$total
-checked_bytes=$total_bytes
-finished=1
-show_progress
-files_word=files
-items_word=items
-if [[ "$expected" == 1 ]]; then files_word='file'; fi
-if [[ "$deletes" == 1 ]]; then items_word='item'; fi
-if [[ "$mode" == --apply ]]; then
-    printf 'Copied or replaced  %s %s    Deleted  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
-else
-    printf 'Would copy or replace  %s %s    Would delete  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
-fi
-finish_report
-save_totals || printf 'Warning: unable to save the library totals for the next estimate.\n' >&2
+    # Redirect before the command substitution so verbose output retains its
+    # original terminal. The same report descriptor records completed removals.
+    compare_library 3>&1 5>"$copies" 6>"$removals"
+    if [[ -n "$work_dir" ]]; then apply_dsm; fi
+    if [[ "$mode" == --apply && "$set_times" == 1 ]]; then set_audio_times; fi
+}
+
+finish_sync() {
+    local finished=1 files_word=files items_word=items scanned_bytes=$total_bytes
+    show_progress
+    if [[ "$expected" == 1 ]]; then files_word='file'; fi
+    if [[ "$deletes" == 1 ]]; then items_word=item; fi
+    if [[ "$mode" == --apply ]]; then
+        printf 'Copied or replaced  %s %s    Deleted  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
+    else
+        printf 'Would copy or replace  %s %s    Would delete  %s %s\n' "$expected" "$files_word" "$deletes" "$items_word"
+    fi
+    finish_report
+    save_totals || printf 'Warning: unable to save the library totals for the next estimate.\n' >&2
+}
+
+main() {
+    configure_platform
+    parse_options "$@"
+    if [[ "$mode" == --verify-timestamps ]]; then
+        verify_timestamps
+        return
+    fi
+
+    check_volumes
+    original_ids="$source_id:$q2_id:$mount_ids"
+    configure_timestamps
+    configure_rsync
+    setup_run
+    setup_terminal
+    load_totals
+    if ! start_report; then
+        if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; log_tmp=''; fi
+        printf 'Warning: cannot save the change list. Use --verbose for details.\n' >&2
+    fi
+    run_comparison 4>>"${log_tmp:-/dev/null}"
+    finish_sync
+}
+
+main "$@"
