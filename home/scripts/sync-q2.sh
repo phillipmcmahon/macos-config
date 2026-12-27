@@ -34,7 +34,7 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.2"
+readonly SCRIPT_VERSION="1.2.1"
 readonly started_at=$SECONDS
 
 configure_platform() {
@@ -78,7 +78,7 @@ Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
   --verify-timestamps  Check only the Synology Btrfs destination (Python 3).
     Print each mismatching path and the affected fields (atime, mtime).
     Exit 0 for a silent match, 1 for mismatches or 2 for a check error.
-    Run as the directory owner. No source share, rsync, logs or cache needed.
+    No source share, rsync, logs or cache needed.
 
 Source       $source_volume/
 Destination  $destination/
@@ -113,9 +113,10 @@ EOF
         cat <<'EOF'
 
 On Synology, the script starts /opt/bin/bash automatically. Previews use
-Python 3 and O_NOATIME, including for SHA-256 comparisons of same-size
-files with --checksum. The account must be able to open each directory
-and each file read with O_NOATIME. If access is denied the preview stops.
+Python 3, with SHA-256 for same-size files when using --checksum.
+Previews and timestamp checks use O_NOATIME. For items owned by another
+account, the script can also rely on a verified noatime mount (or nodiratime
+for directories). It stops before reading if neither protects access times.
 Live syncs use rsync and GNU cp, mv and stat. Both shares must exist on
 the same Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
@@ -333,10 +334,11 @@ recheck_volumes() {
 }
 
 # Linux rsync --open-noatime protects files but its directory listings
-# can still change atime. Use protected descriptors for both trees, never
-# a normal walk followed by a timestamp repair.
+# can still change atime. Check protection before listing directories or
+# reading file data on either tree, including during timestamp verification.
 nas_read_only() {
     "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" <<'PYTHON'
+import errno
 import hashlib
 import os
 import re
@@ -349,9 +351,9 @@ from datetime import datetime
 source, destination, mode, comparison, stamp = sys.argv[1:]
 verify = mode == "--verify-timestamps"
 checksum = comparison == "--checksum"
-if not hasattr(os, "O_NOATIME"):
-    print("ERROR  Python lacks O_NOATIME. Cannot guarantee unchanged access times.", file=sys.stderr)
-    sys.exit(2)
+# Linux statfs flags. Some Python builds omit the symbolic constants.
+NOATIME = getattr(os, "ST_NOATIME", 0x0400)
+NODIRATIME = getattr(os, "ST_NODIRATIME", 0x0800)
 
 
 def metadata(fd, name):
@@ -369,21 +371,36 @@ def protected(parent, name, path, info):
     if info is None:
         yield None
         return
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME
-    if stat.S_ISDIR(info.st_mode):
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    directory = stat.S_ISDIR(info.st_mode)
+    if directory:
         flags |= os.O_DIRECTORY
     elif stat.S_ISREG(info.st_mode):
         flags |= os.O_NONBLOCK
     else:
         raise OSError(f"Expected a directory or a regular file at {path!r}")
+    # Linux can reject O_NOATIME on a root-owned DSM share even when
+    # /volume1 already uses noatime. Opening a descriptor does not read
+    # the file or enumerate the directory. Check that exact descriptor
+    # before allowing either operation, including across nested mounts.
+    noatime = getattr(os, "O_NOATIME", 0)
     try:
-        fd = os.open(name, flags, dir_fd=parent)
+        fd = os.open(name, flags | noatime, dir_fd=parent)
     except PermissionError as exc:
-        raise PermissionError(f"Cannot open {path!r} with O_NOATIME. "
-                              "Check ownership and read permissions.") from exc
+        if exc.errno != errno.EPERM or not noatime:
+            raise PermissionError(f"Cannot open {path!r}. {exc.strerror}") from exc
+        noatime = 0
+        fd = os.open(name, flags, dir_fd=parent)
     try:
         if signature(os.fstat(fd)) != signature(info):
             raise OSError(f"Entry changed before reading {path!r}")
+        if not noatime:
+            mask = NOATIME | NODIRATIME if directory else NOATIME
+            if not (os.fstatvfs(fd).f_flag & mask):
+                raise PermissionError(
+                    f"Cannot preserve access time for {path!r} "
+                    f"(owner UID {info.st_uid}, running UID {os.geteuid()}). "
+                    "O_NOATIME is unavailable and the mount allows access time updates.")
         yield fd
         if signature(os.fstat(fd)) != signature(info):
             raise OSError(f"Entry changed while reading {path!r}")
@@ -1070,6 +1087,12 @@ sync_output() {
                 print_line=$verbose
                 ;;
             'created directory '*|'sending file list'*) print_line=$verbose ;;
+            'ERROR  '*)
+                # Finish the in-place preview line before reporting a failure.
+                if (( terminal )); then printf '\n' >&2; fi
+                printf '%s\n' "$line" >&2
+                continue
+                ;;
             'rsync:'*|'rsync error:'*|'rsync warning:'*) print_line=1; channel=2 ;;
             *)
                 print_line=1
@@ -1090,7 +1113,8 @@ sync_output() {
 # Reuse one progress, reporting and cache pipeline for both backends.
 comparison_events() {
     if (( nas_preview )); then
-        nas_read_only
+        # Let the progress renderer serialise diagnostics with the bar.
+        nas_read_only 2>&1
     else
         "$rsync_bin" "${options[@]}" "$source_volume/" "$destination/" 2>&1
     fi
