@@ -34,7 +34,7 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.2.1"
+readonly SCRIPT_VERSION="1.3"
 readonly started_at=$SECONDS
 
 configure_platform() {
@@ -113,7 +113,10 @@ EOF
         cat <<'EOF'
 
 On Synology, the script starts /opt/bin/bash automatically. Previews use
-Python 3, with SHA-256 for same-size files when using --checksum.
+Python 3. With --checksum, a preview compares equal-size files directly
+in 1 MiB blocks and stops at the first difference in each pair. Progress
+counts the full source size once a pair is decided. On --apply, rsync
+performs the checksum comparison.
 Previews and timestamp checks use O_NOATIME. For items owned by another
 account, the script can also rely on a verified noatime mount (or nodiratime
 for directories). It stops before reading if neither protects access times.
@@ -339,7 +342,6 @@ recheck_volumes() {
 nas_read_only() {
     "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" <<'PYTHON'
 import errno
-import hashlib
 import os
 import re
 import stat
@@ -351,6 +353,7 @@ from datetime import datetime
 source, destination, mode, comparison, stamp = sys.argv[1:]
 verify = mode == "--verify-timestamps"
 checksum = comparison == "--checksum"
+BLOCK_SIZE = 1024 * 1024
 # Linux statfs flags. Some Python builds omit the symbolic constants.
 NOATIME = getattr(os, "ST_NOATIME", 0x0400)
 NODIRATIME = getattr(os, "ST_NODIRATIME", 0x0800)
@@ -448,25 +451,19 @@ def item(code, path, length=0):
     sys.stdout.buffer.write(b"@%s|%d|%s\n" % (code, length, escaped(path)))
 
 
-def digest(parent, name, path, info, offset):
-    result = hashlib.sha256()
-    with protected(parent, name, path, info) as fd:
-        done = 0
-        last = time.monotonic()
-        while True:
-            block = os.read(fd, 1024 * 1024)
-            if not block:
-                break
-            result.update(block)
-            done += len(block)
-            now = time.monotonic()
-            if now - last >= 0.5:
-                # Both reads together represent one file's worth of work.
-                print("Q2_PARTIAL", (offset + done) // 2)
-                last = now
-        if done != info.st_size:
-            raise OSError(f"Short read of {path!r}")
-    return result.digest()
+def read_block(fd, size, path):
+    # A read can return fewer bytes than requested. Keep both sides aligned
+    # and treat premature EOF as an error, even if both files end early.
+    chunk = os.read(fd, size)
+    if len(chunk) == size:
+        return chunk
+    partial = bytearray()
+    while chunk:
+        partial.extend(chunk)
+        if len(partial) == size:
+            return partial
+        chunk = os.read(fd, size - len(partial))
+    raise OSError(f"Short read of {path!r}")
 
 
 def needs_copy(src, dst, name, path, left, right):
@@ -474,9 +471,27 @@ def needs_copy(src, dst, name, path, left, right):
         return True
     if not checksum:
         return False
-    a = digest(src, name, os.path.join(source, path), left, 0)
-    b = digest(dst, name, os.path.join(destination, path), right, left.st_size)
-    return a != b
+
+    # Keep both descriptors protected until the comparison finishes. Even
+    # an early return runs both post-read checks for concurrent changes.
+    src_path = os.path.join(source, path)
+    dst_path = os.path.join(destination, path)
+    with protected(src, name, src_path, left) as src_fd, \
+            protected(dst, name, dst_path, right) as dst_fd:
+        done = 0
+        last = time.monotonic()
+        while done < left.st_size:
+            size = min(BLOCK_SIZE, left.st_size - done)
+            if read_block(src_fd, size, src_path) != read_block(dst_fd, size, dst_path):
+                return True
+            done += size
+            now = time.monotonic()
+            if done < left.st_size and now - last >= 0.5:
+                # Paired reads advance by one source block. The final item
+                # replaces this partial count with the full source size.
+                print("Q2_PARTIAL", done)
+                last = now
+    return False
 
 
 def extra(parent, name, path, info):
