@@ -10,6 +10,7 @@
 #
 # --verify-timestamps checks the DSM destination independently. Keep it
 # ahead of sync setup so even a clean check produces no progress or logs.
+# --verify-access-times measures both trees around each normal DSM preview.
 #
 # Keep this launcher compatible with /bin/sh. exec preserves the PID, so
 # the chosen Bash reads the script only once, even through a symlink.
@@ -34,7 +35,7 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
-readonly SCRIPT_VERSION="1.3"
+readonly SCRIPT_VERSION="1.4"
 readonly started_at=$SECONDS
 
 configure_platform() {
@@ -64,6 +65,7 @@ usage() {
 sync-q2.sh $SCRIPT_VERSION
 
 Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
+       ./${0##*/} --verify-access-times
        ./${0##*/} --verify-timestamps
        ./${0##*/} --version
 
@@ -74,6 +76,12 @@ Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
   --verbose    Also print individual paths and comparison statistics.
   --version    Print the script version and exit.
   --help       Show this help.
+
+  --verify-access-times  Run both Synology dry runs and check for atime changes.
+    Compare both trees before and after --size-only, then repeat for --checksum.
+    Include both roots, excluded folders and all regular files and directories.
+    Skip symlinks. Each successful preview updates the usual report and cache.
+    Exit 0 if unchanged, 1 for differences or 2 for an incomplete check.
 
   --verify-timestamps  Check only the Synology Btrfs destination (Python 3).
     Print each mismatching path and the affected fields (atime, mtime).
@@ -132,7 +140,7 @@ EOF
 fail() {
     printf 'ERROR  %s\n' "$1" >&2
     # Verification reserves status 1 for a completed check with mismatches.
-    if [[ "$mode" == --verify-timestamps ]]; then exit 2; fi
+    if [[ "$mode" == --verify-* ]]; then exit 2; fi
     exit 1
 }
 
@@ -157,9 +165,9 @@ parse_options() {
                 printf 'sync-q2.sh %s\n' "$SCRIPT_VERSION"
                 exit 0
                 ;;
-            --verify-timestamps)
+            --verify-timestamps|--verify-access-times)
                 mode=$option
-                (( $# == 1 )) || fail "Use --verify-timestamps on its own."
+                (( $# == 1 )) || fail "Use $option on its own."
                 ;;
             --verbose|-v)
                 verbose=1
@@ -340,7 +348,7 @@ recheck_volumes() {
 # can still change atime. Check protection before listing directories or
 # reading file data on either tree, including during timestamp verification.
 nas_read_only() {
-    "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" <<'PYTHON'
+    "$python_bin" -I -B -u - "$source_volume" "$destination" "$mode" "$comparison" "$FIXED_TOUCH_TIME" "$0" <<'PYTHON'
 import errno
 import os
 import re
@@ -350,8 +358,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 
-source, destination, mode, comparison, stamp = sys.argv[1:]
-verify = mode == "--verify-timestamps"
+source, destination, mode, comparison, stamp, script = sys.argv[1:]
+verify_fixed_time = mode == "--verify-timestamps"
 checksum = comparison == "--checksum"
 BLOCK_SIZE = 1024 * 1024
 # Linux statfs flags. Some Python builds omit the symbolic constants.
@@ -436,6 +444,45 @@ def verify_times(fd):
             print(f"{path!r}  {', '.join(bad)}")
             mismatched = True
     return int(mismatched)
+
+
+def access_snapshot(root):
+    # Reuse the protected directory walk. Record actual atimes, including
+    # the root and excluded paths, without opening any regular files.
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"Expected a directory at {root!r}")
+    with protected(None, root, root, info) as fd:
+        return {path: entry.st_atime_ns for path, entry in verify_tree(fd, root)}
+
+
+def check_preview(method):
+    import subprocess
+
+    print(f"\n{method}  Recording access times on both trees...")
+    before = {root: access_snapshot(root) for root in (source, destination)}
+
+    # Run the same command a user would run. Inherit the terminal for the
+    # progress bar and ETA. Never forward the caller's flags to the child.
+    result = subprocess.run(["/bin/sh", os.path.realpath(script), "--dry-run", method])
+    if result.returncode:
+        raise OSError(f"{method} dry run failed with status {result.returncode}.")
+
+    print(f"{method}  Checking access times...")
+    failed = False
+    for root, old in before.items():
+        new = access_snapshot(root)
+        changes = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+        if not changes:
+            unit = "item" if len(old) == 1 else "items"
+            print(f"PASS  {method}  {root}  {len(old)} {unit} unchanged")
+            continue
+        failed = True
+        unit = "difference" if len(changes) == 1 else "differences"
+        print(f"FAIL  {method}  {root}  {len(changes)} {unit} (atime in ns)")
+        for path in changes:
+            print(f"  {path!r}  {old.get(path, 'missing')} -> {new.get(path, 'missing')}")
+    return failed
 
 
 # Use the same item codes as the Bash progress and change-list reader.
@@ -555,16 +602,22 @@ class Preview:
 
 
 def run():
+    if mode == "--verify-access-times":
+        # Take a fresh baseline for each test, even if the first found changes.
+        size_failed = check_preview("--size-only")
+        checksum_failed = check_preview("--checksum")
+        return int(size_failed or checksum_failed)
+
     try:
         dest_info = os.lstat(destination)
     except FileNotFoundError:
-        if verify:
+        if verify_fixed_time:
             raise
         dest_info = None
     if dest_info and not stat.S_ISDIR(dest_info.st_mode):
         raise OSError(f"Expected an audio directory at {destination!r}")
     with protected(None, destination, destination, dest_info) as dst:
-        if verify:
+        if verify_fixed_time:
             return verify_times(dst)
         preview = Preview()
         with protected(None, source, source, os.lstat(source)) as src:
@@ -576,7 +629,8 @@ def run():
 try:
     sys.exit(run())
 except (OSError, ValueError, OverflowError, RecursionError) as exc:
-    label = "Timestamp verification" if verify else "NAS preview"
+    label = {"--verify-timestamps": "Timestamp verification",
+             "--verify-access-times": "Access time verification"}.get(mode, "NAS preview")
     print(f"ERROR  {label} incomplete. {exc}", file=sys.stderr)
     sys.exit(2)
 PYTHON
@@ -1411,11 +1465,11 @@ main() {
     configure_platform
     parse_options "$@"
     nas_preview=0
-    if [[ "$mode" == --verify-timestamps ]]; then
-        [[ "$platform" == Linux ]] || fail "Run --verify-timestamps on the Synology NAS. The exFAT card cannot store 1977."
+    if [[ "$mode" == --verify-* ]]; then
+        [[ "$platform" == Linux ]] || fail "Run $mode on the Synology NAS."
         check_volumes
         [[ -d "$destination" ]] || fail "Missing audio directory: $destination"
-        python_bin=$(type -P python3) || fail "Python 3 is required for --verify-timestamps."
+        python_bin=$(type -P python3) || fail "Python 3 is required for $mode."
         nas_read_only
         return
     fi
