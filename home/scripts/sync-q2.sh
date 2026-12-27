@@ -1,9 +1,31 @@
-#!/bin/bash
+#!/bin/sh
+# shellcheck shell=bash
 # Mirror plexaudio on macOS (Bash 3.2+) or Synology DSM (Entware Bash).
+# Keep this launcher compatible with /bin/sh. exec preserves the PID, so
+# the chosen Bash reads the script only once, even through a symlink.
+platform=$(uname -s) || exit 1
+if [ "${SYNC_Q2_BASH_PID-}" != "$$" ]; then
+    case "$platform" in
+        Darwin) bash_bin=/bin/bash ;;
+        Linux)  bash_bin=/opt/bin/bash ;;
+        *) printf 'This script supports macOS and Synology DSM.\n' >&2; exit 1 ;;
+    esac
+    if [ ! -x "$bash_bin" ]; then
+        printf 'ERROR  Cannot execute %s. Check that Bash is installed and executable.\n' "$bash_bin" >&2
+        exit 126
+    fi
+    export SYNC_Q2_BASH_PID=$$
+    exec "$bash_bin" -- "$0" "$@"
+fi
+unset SYNC_Q2_BASH_PID
+if [ -z "${BASH_VERSION-}" ]; then
+    printf 'ERROR  The selected interpreter did not start Bash.\n' >&2
+    exit 126
+fi
+
 set -euo pipefail
 readonly started_at=$SECONDS
 
-platform=$(uname -s)
 case "$platform" in
     Darwin)
         readonly source_volume=/Volumes/plexaudio
@@ -17,16 +39,16 @@ case "$platform" in
         readonly q2_volume=/volume1/q2
         cache_dir=.cache
         ;;
-    *) printf 'This script supports macOS and Synology DSM.\n' >&2; exit 1 ;;
 esac
 readonly destination="$q2_volume/audio"
+readonly FIXED_TOUCH_TIME="197711040412.17"
 
 usage() {
     cat <<EOF
-Usage: ${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
+Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
 
   --dry-run    Preview copies and deletions (default).
-  --apply      Copy new or changed files and delete destination-only items.
+  --apply      Sync, delete destination-only items, then set timestamps.
   --size-only  Skip files with matching sizes (default).
   --checksum   Compare file contents to detect same-size changes.
   --verbose    Also print individual paths and full rsync statistics.
@@ -40,7 +62,13 @@ The latest successful preview and live run have separate change lists.
   ~/$cache_dir/sync-q2.last-dry-run.log
   ~/$cache_dir/sync-q2.last-apply.log
 
-The top-level exclude/ directory is skipped and protected from deletion.
+The source's top-level exclude/ is skipped. The mirror removes old copies
+of excluded items inside audio/ on --apply, including audio/exclude/.
+After each successful apply, set access and modification times on audio/
+itself and all its regular files and directories, even if unchanged.
+The local time is 4 November 1977 at 04:12:17. Skip this step on exFAT.
+Previews never run touch. Symlinks are skipped.
+
 Both methods ignore modification times and include unchanged files in
 progress. Size-only estimates use entry and file counts. Checksum estimates
 use source bytes, including files that need no transfer. Sizes are decimal.
@@ -56,8 +84,9 @@ EOF
     if [[ "$platform" == Linux ]]; then
         cat <<'EOF'
 
-On Synology, use /opt/bin/bash, rsync and GNU cp, mv and stat. Both
-shares must exist on the same Btrfs volume. Skip @eaDir and the root
+On Synology, the script starts /opt/bin/bash automatically. It needs
+rsync and GNU cp, mv and stat. Both shares must exist on the same
+Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
 changed files with cp --reflink=always, then runs a deletion-only pass
 if needed. An empty source blocks an apply. A preview cannot verify
@@ -207,8 +236,29 @@ recheck_volumes() {
 check_volumes
 original_ids="$source_id:$q2_id:$mount_ids"
 
+# DSM checks Btrfs above. On a Mac, identify the Q2 mount before
+# attempting any timestamp changes. exFAT cannot represent 1977.
+set_times=1
+printf -v time_label '%s-%s-%s %s:%s:%s local time on apply (including audio/)' \
+    "${FIXED_TOUCH_TIME:0:4}" "${FIXED_TOUCH_TIME:4:2}" "${FIXED_TOUCH_TIME:6:2}" \
+    "${FIXED_TOUCH_TIME:8:2}" "${FIXED_TOUCH_TIME:10:2}" "${FIXED_TOUCH_TIME:13:2}"
+if [[ "$platform" == Darwin ]]; then
+    volume_info=$(LC_ALL=C /usr/sbin/diskutil info "$q2_volume" 2>/dev/null || true)
+    fs_pattern='(File System Personality|Type \(Bundle\)):[[:blank:]]*([^[:space:]]+)'
+    if [[ "$volume_info" =~ $fs_pattern ]]; then
+        case "${BASH_REMATCH[2]}" in
+            [Ee][Xx][Ff][Aa][Tt]) set_times=0; time_label='Skipped on exFAT' ;;
+        esac
+    else
+        set_times=0
+        time_label='Skipped because the Q2 filesystem could not be identified'
+    fi
+fi
+
 rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
-filters=('--exclude=/exclude/')
+# Use identical rules for the preview, live Mac sync and DSM deletion pass.
+# Unwanted copies in the mirror must not be protected by the source filters.
+filters=(--delete-excluded '--exclude=/exclude/')
 if [[ "$platform" == Linux ]]; then
     filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
 fi
@@ -236,8 +286,9 @@ elif [[ "$platform" == Linux ]]; then
 else
     printf 'APPLY  Copying files and deleting destination-only items.\n'
 fi
-printf 'Source       %s/\nDestination  %s/\nComparison   %s\n\n' \
+printf 'Source       %s/\nDestination  %s/\nComparison   %s\n' \
     "$source_volume" "$destination" "$comparison"
+printf 'Timestamps   %s\n\n' "$time_label"
 
 # Use the shell clock and keep hours above 24 for long checksum runs.
 format_duration() {
@@ -363,8 +414,8 @@ start_report() {
     [[ ! -L "$log_path" && ( ! -e "$log_path" || -f "$log_path" ) ]] || return 1
     mkdir -p "${log_path%/*}" || return 1
     log_tmp=$(mktemp "$log_path.XXXXXX") || return 1
-    printf '%s  %s  %s\nSource       %s/\nDestination  %s/\n\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$kind" "$comparison" "$source_volume" "$destination" > "$log_tmp"
+    printf '%s  %s  %s\nSource       %s/\nDestination  %s/\nTimestamps   %s\n\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$kind" "$comparison" "$source_volume" "$destination" "$time_label" > "$log_tmp"
 }
 
 finish_report() {
@@ -788,7 +839,19 @@ apply_dsm() {
         "$rsync_bin" -r --delete --delete-delay --existing --ignore-existing \
             --max-delete="$deletes" "${filters[@]}" "$source_volume/" "$destination/"
     fi
-    if (( verbose )); then printf '\nApplied successfully. Files cloned: %d\n' "$done_files"; fi
+    if (( verbose )); then printf '\nFiles cloned: %d\n' "$done_files"; fi
+}
+
+set_audio_times() {
+    # Walk the destination after all writes and deletions. Depth-first
+    # order leaves audio/ last. Do not follow links or recreate missing files.
+    recheck_volumes
+    [[ -d "$destination" && ! -L "$destination" ]] || fail "Missing audio directory: $destination"
+    status_line "Setting access and modification times on audio/ and its contents"
+    if ! find "$destination" -xdev -depth \( -type d -o -type f \) \
+        -exec touch -c -h -a -m -t "$FIXED_TOUCH_TIME" -- {} +; then
+        fail "The sync finished but some audio timestamps could not be set."
+    fi
 }
 
 # Recheck the mounts after probing rsync and immediately before comparison.
@@ -820,10 +883,14 @@ elif (( sized == total )); then
     total_bytes=$checked_bytes
 else
     if [[ -n "$plan" ]]; then fail "Incomplete rsync file lengths. No changes applied."; fi
+    total_bytes=''
+fi
+if [[ -n "$plan" ]]; then apply_dsm; fi
+if [[ "$mode" == --apply && "$set_times" == 1 ]]; then set_audio_times; fi
+if [[ -z "$total_bytes" ]]; then
     printf 'Warning: rsync completed but reported incomplete file lengths. Cache unchanged.\n' >&2
     exit 0
 fi
-if [[ -n "$plan" ]]; then apply_dsm; fi
 checked=$total
 checked_bytes=$total_bytes
 finished=1
