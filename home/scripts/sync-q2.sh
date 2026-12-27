@@ -1,6 +1,16 @@
 #!/bin/sh
 # shellcheck shell=bash
-# Mirror plexaudio on macOS (Bash 3.2+) or Synology DSM (Entware Bash).
+# sync-q2.sh
+# Mirror the contents of plexaudio/ into q2/audio/ on macOS or Synology DSM.
+#
+# With no arguments, preview changes using file sizes. Only --apply may
+# change the mirror, including deleting destination-only and excluded items.
+# On macOS, rsync performs the copy. On DSM, rsync plans the changes and
+# Btrfs reflinks share file data until either copy is modified.
+#
+# --verify-timestamps checks the DSM destination independently. Keep it
+# ahead of sync setup so even a clean check produces no progress or logs.
+#
 # Keep this launcher compatible with /bin/sh. exec preserves the PID, so
 # the chosen Bash reads the script only once, even through a symlink.
 platform=$(uname -s) || exit 1
@@ -24,8 +34,11 @@ if [ -z "${BASH_VERSION-}" ]; then
 fi
 
 set -euo pipefail
+readonly SCRIPT_VERSION="1.0"
 readonly started_at=$SECONDS
 
+# Platform paths and defaults. The Mac uses its native Bash 3.2, so keep
+# the shared code compatible with that version even with Entware on DSM.
 case "$platform" in
     Darwin)
         readonly source_volume=/Volumes/plexaudio
@@ -41,18 +54,29 @@ case "$platform" in
         ;;
 esac
 readonly destination="$q2_volume/audio"
+# Local time for both touch and verification, in YYYYMMDDhhmm.SS format.
 readonly FIXED_TOUCH_TIME="197711040412.17"
 
 usage() {
     cat <<EOF
+sync-q2.sh $SCRIPT_VERSION
+
 Usage: ./${0##*/} [--dry-run | --apply] [--size-only | --checksum] [--verbose]
+       ./${0##*/} --verify-timestamps
+       ./${0##*/} --version
 
   --dry-run    Preview copies and deletions (default).
   --apply      Sync, delete destination-only items, then set timestamps.
   --size-only  Skip files with matching sizes (default).
   --checksum   Compare file contents to detect same-size changes.
   --verbose    Also print individual paths and full rsync statistics.
+  --version    Print the script version and exit.
   --help       Show this help.
+
+  --verify-timestamps  Check only the Synology Btrfs destination (Python 3).
+    Print each mismatching path and the affected fields (atime, mtime).
+    Exit 0 for a silent match, 1 for mismatches or 2 for a check error.
+    Run as the directory owner. No source share, rsync, logs or cache needed.
 
 Source       $source_volume/
 Destination  $destination/
@@ -75,7 +99,7 @@ use source bytes, including files that need no transfer. Sizes are decimal.
 The NAS reports batches of files. Q2 progress advances as files are checked,
 so it can pause during a large file. ETA excludes any final write or cleanup.
 
-Each successful run, including a preview, saves the file count, entry count
+Each successful sync or preview saves the file count, entry count
 and exact regular-file bytes in ~/$cache_dir/sync-q2.last-count.
 There is no preliminary scan. Before the first byte total is saved, checksum
 estimates use the previous rounded report of 769 GB. Dry runs leave both
@@ -84,7 +108,7 @@ EOF
     if [[ "$platform" == Linux ]]; then
         cat <<'EOF'
 
-On Synology, the script starts /opt/bin/bash automatically. It needs
+On Synology, the script starts /opt/bin/bash automatically. Syncing needs
 rsync and GNU cp, mv and stat. Both shares must exist on the same
 Btrfs volume. The sync skips @eaDir directories and the root
 #recycle and #snapshot folders. An apply uses rsync to plan, clones the
@@ -97,6 +121,8 @@ EOF
 
 fail() {
     printf 'ERROR  %s\n' "$1" >&2
+    # Verification reserves status 1 for a completed check with mismatches.
+    if [[ "$mode" == --verify-timestamps ]]; then exit 2; fi
     exit 1
 }
 
@@ -105,11 +131,24 @@ if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
     exit 0
 fi
 
+# Parse options before checking mounts. An empty mode is a dry run.
 mode=
 comparison=
 verbose=0
 for option in "$@"; do
     case "$option" in
+        --version)
+            if (( $# != 1 )); then
+                printf 'Use --version on its own.\n' >&2
+                exit 2
+            fi
+            printf 'sync-q2.sh %s\n' "$SCRIPT_VERSION"
+            exit 0
+            ;;
+        --verify-timestamps)
+            mode=$option
+            (( $# == 1 )) || fail "Use --verify-timestamps on its own."
+            ;;
         --verbose|-v)
             verbose=1
             ;;
@@ -159,13 +198,23 @@ volume_id() {
     printf '%s\n' "$id"
 }
 
+check_dsm_share() {
+    local fs
+    [[ -d "$1" && ! -L "$1" ]] || fail "Expected an existing DSM shared folder at $1"
+    fs=$(stat -f -c '%T' "$1") || fail "Cannot inspect the filesystem at $1"
+    [[ "$fs" == btrfs ]] || fail "$1 must be on Btrfs."
+}
+
 # DSM shares can be Btrfs subvolumes without individual mount records.
 # Their device IDs can differ even when they share the same storage.
 check_dsm() {
-    local dir id point rest root_id='' src_mount='' dst_mount='' fs
+    local id point rest root_id='' src_mount='' dst_mount=''
     local device='' backing src_inode dst_inode
     [[ -r /proc/self/mountinfo ]] || fail "Cannot read the Linux mount table."
+    # Fields 1 and 5 identify the mount and its path. Skip the variable
+    # mount options by locating the filesystem type after the separator.
     while IFS=' ' read -r id _ _ _ point rest; do
+        if [[ "$mode" == --verify-timestamps && "$point" == "$source_volume" ]]; then continue; fi
         case "$point" in
             /volume1|"$source_volume"|"$q2_volume")
                 [[ "$rest" == *' - btrfs '* ]] || fail "$point is not a Btrfs mount."
@@ -182,20 +231,20 @@ check_dsm() {
                 esac
                 ;;
             "$destination"|"$destination"/*)
+                # A nested mount could expose unrelated files to --delete.
                 fail "Unexpected mount inside the destination at $point"
                 ;;
         esac
     done < /proc/self/mountinfo
     [[ -n "$root_id" ]] || fail "The Btrfs volume /volume1 is not mounted."
-    for dir in "$source_volume" "$q2_volume"; do
-        [[ -d "$dir" && ! -L "$dir" ]] || fail "Expected an existing DSM shared folder at $dir"
-        fs=$(stat -f -c '%T' "$dir") || fail "Cannot inspect the filesystem at $dir"
-        [[ "$fs" == btrfs ]] || fail "$dir must be on Btrfs."
-    done
+    check_dsm_share "$q2_volume"
+    q2_id=$(device_id "$q2_volume")
+    if [[ "$mode" == --verify-timestamps ]]; then return 0; fi
+
+    check_dsm_share "$source_volume"
     [[ ! "$source_volume" -ef "$q2_volume" && ! "$source_volume" -ef "$destination" ]] ||
         fail "Source and destination refer to the same directory."
     source_id=$(device_id "$source_volume")
-    q2_id=$(device_id "$q2_volume")
     src_inode=$(stat -c '%i' "$source_volume") || fail "Cannot inspect the source share."
     dst_inode=$(stat -c '%i' "$q2_volume") || fail "Cannot inspect the Q2 share."
     mount_ids="$device:$root_id:$src_mount:$dst_mount:$src_inode:$dst_inode"
@@ -212,7 +261,9 @@ check_volumes() {
     else
         check_dsm
     fi
-    [[ -r "$source_volume" && -x "$source_volume" ]] || fail "Cannot read $source_volume"
+    if [[ "$mode" != --verify-timestamps ]]; then
+        [[ -r "$source_volume" && -x "$source_volume" ]] || fail "Cannot read $source_volume"
+    fi
     [[ -x "$q2_volume" ]] || fail "Cannot access $q2_volume"
 
     # rsync can create audio/ on the first live run. Never follow a redirected target.
@@ -228,10 +279,75 @@ check_volumes() {
     fi
 }
 
+# The same paths may refer to a different device after a remount. Compare
+# against the identities captured before the first rsync invocation.
 recheck_volumes() {
     check_volumes
     [[ "$source_id:$q2_id:$mount_ids" == "$original_ids" ]] || fail "A volume changed before the sync."
 }
+
+# An ordinary directory walk can update the very access times we check.
+# Only the standalone NAS check needs Python. Never fall back to find.
+if [[ "$mode" == --verify-timestamps ]]; then
+    [[ "$platform" == Linux ]] || fail "Run --verify-timestamps on the Synology NAS. The exFAT card cannot store 1977."
+    check_volumes
+    [[ -d "$destination" ]] || fail "Missing audio directory: $destination"
+    python_bin=$(type -P python3) || fail "Python 3 is required for --verify-timestamps."
+    exec "$python_bin" -I -B - "$destination" "$FIXED_TOUCH_TIME" <<'PY'
+import os
+import stat
+import sys
+from datetime import datetime
+
+root, stamp = sys.argv[1:]
+if not hasattr(os, "O_NOATIME"):
+    print("ERROR  This Python build lacks O_NOATIME. Cannot safely check access times.", file=sys.stderr)
+    sys.exit(2)
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
+
+
+def entries(path, name, parent=None):
+    # Open each child relative to its parent so links cannot redirect the walk.
+    try:
+        fd = os.open(name, flags, dir_fd=parent)
+    except PermissionError as exc:
+        raise PermissionError(f"Cannot inspect {path!r} with O_NOATIME. Run as the directory owner.") from exc
+    try:
+        # Yield each directory itself, including audio/ and empty directories.
+        # Stat regular files without opening them or reading any audio data.
+        yield path, os.fstat(fd)
+        for child in sorted(os.listdir(fd)):
+            full = os.path.join(path, child)
+            info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                yield from entries(full, child, fd)
+            elif stat.S_ISREG(info.st_mode):
+                yield full, info
+    finally:
+        os.close(fd)
+
+
+try:
+    # Interpret the same local wall clock time as touch -t, to the nanosecond.
+    target = int(datetime.strptime(stamp, "%Y%m%d%H%M.%S").timestamp()) * 10**9
+    mismatched = False
+    for path, info in entries(root, root):
+        bad = []
+        if info.st_atime_ns != target:
+            bad.append("atime")
+        if info.st_mtime_ns != target:
+            bad.append("mtime")
+        if bad:
+            # Escape embedded newlines so each item occupies one output line.
+            print(f"{path!r}  {', '.join(bad)}")
+            mismatched = True
+except (OSError, ValueError, OverflowError, RecursionError) as exc:
+    print(f"ERROR  Timestamp verification incomplete. {exc}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(1 if mismatched else 0)
+PY
+fi
 
 check_volumes
 original_ids="$source_id:$q2_id:$mount_ids"
@@ -257,12 +373,16 @@ fi
 
 rsync_bin=$(type -P rsync) || fail "Cannot find rsync on PATH."
 # Use identical rules for the preview, live Mac sync and DSM deletion pass.
-# Unwanted copies in the mirror must not be protected by the source filters.
+# The leading slash anchors exclude/ at the source root. --delete-excluded
+# removes stale copies in audio/ without deleting anything from plexaudio/.
 filters=(--delete-excluded '--exclude=/exclude/')
 if [[ "$platform" == Linux ]]; then
     filters+=('--exclude=@eaDir/' '--exclude=/#recycle/' '--exclude=/#snapshot/')
 fi
 options=(-rvh "$comparison" --delete "${filters[@]}" --stats)
+
+# Track only temporary files owned by this run. A completed clone or
+# published report has already been renamed, so cleanup leaves it intact.
 plan=''
 clone_tmp=''
 log_tmp=''
@@ -367,6 +487,8 @@ valid_bytes() {
     [[ "$1" =~ ^(0|[1-9][0-9]{0,14})$ ]]
 }
 
+# Cache lines hold regular files, all entries, then exact file bytes.
+# Accept older, shorter caches so an upgrade needs no extra NAS scan.
 if [[ -n "${HOME:-}" ]]; then
     count_cache="$HOME/$cache_dir/sync-q2.last-count"
     if [[ -f "$count_cache" && ! -L "$count_cache" && -r "$count_cache" ]]; then
@@ -392,6 +514,7 @@ if [[ -n "${HOME:-}" ]]; then
     fi
 fi
 
+# Rename a sibling temporary file so readers never see a partial count.
 save_totals() {
     local tmp
     [[ -n "$count_cache" && ! -L "$count_cache" ]] || return 1
@@ -530,6 +653,9 @@ draw_bar() {
     status_line "$text  $timing" "$final"
 }
 
+# The sender scans the NAS while the receiver checks Q2. These counts
+# overlap, so estimate each phase separately. Checksum work scales with
+# bytes read, whereas size comparisons need one metadata check per file.
 show_progress() {
     local now=$SECONDS percent=0 scan='' elapsed eta='--:--:--' eta_label=ETA
     local done_units=$checked target=$total scan_units=$scanned scan_target=$entries
@@ -592,6 +718,9 @@ show_progress() {
     draw_bar 'Q2 check' Q2 "$percent" "$detail" "$pair" "Elapsed $elapsed  $eta_label $eta" "$scan" "$finished"
 }
 
+# Parse one stream for progress, the change report and the DSM clone plan.
+# stdout returns just the counters to the calling shell. File descriptor 2
+# carries progress and errors, 3 carries verbose output and 4 the report.
 sync_output() {
     local line checked=0 scanned=0 finished=0 last=-1 step=0 milestone
     local print_line channel report='' scan_started=$SECONDS eta_logged=0 action
@@ -608,7 +737,7 @@ sync_output() {
         file_size=
         channel=3
         case "$line" in
-            $'\001') ;;
+            $'\001') ;;  # Idle timer tick. Refresh the clock without counting a file.
             '[sender] make_file('*)
                 scanned=$((scanned + 1))
                 ;;
@@ -630,6 +759,8 @@ sync_output() {
                 fi
                 ;;
             'recv_generator('*')')
+                # Match the receiver's file index to the sender's byte count.
+                # An unchanged-file message gives a name but omits the length.
                 id=${line##*,}
                 id=${id%)}
                 current_size=
@@ -792,6 +923,8 @@ clone_file() {
     clone_tmp=''
 }
 
+# On DSM a live run starts with an rsync preview. Check its totals before
+# writing anything. Finish all clones before allowing any deletions.
 apply_dsm() {
     local record path relative parent cp_bin length done_files=0
     local start=$SECONDS last=-1 elapsed eta
@@ -833,8 +966,8 @@ apply_dsm() {
     (( done_files == planned )) || fail "The clone list was interrupted. Deletions skipped."
     recheck_volumes
     if (( deletes )); then
-        # Both skip options together leave only deletions enabled. Never
-        # read every file a second time for checksums or copy file data here.
+        # --existing skips new files and --ignore-existing skips existing
+        # files. Cap deletions at the preview count if the tree has changed.
         status_line "Removing destination-only items ($deletes)"
         "$rsync_bin" -r --delete --delete-delay --existing --ignore-existing \
             --max-delete="$deletes" "${filters[@]}" "$source_volume/" "$destination/"
@@ -854,7 +987,8 @@ set_audio_times() {
     fi
 }
 
-# Recheck the mounts after probing rsync and immediately before comparison.
+# Run the comparison. A missing report is recoverable, but a changed
+# mount must stop the run before rsync sees either path.
 if ! start_report; then
     if [[ -n "$log_tmp" ]]; then rm -f -- "$log_tmp"; log_tmp=''; fi
     printf 'Warning: cannot save the change list. Use --verbose for details.\n' >&2
@@ -867,6 +1001,7 @@ else
     printf 'Progress estimate based on %d files (%s).\n' "$total" "$basis" >&2
 fi
 
+# Trailing slashes mirror the contents of plexaudio/ directly into audio/.
 # Pipefail prevents a failed or interrupted sync from reporting success or
 # replacing the last good cache, even if rsync has already printed its stats.
 {
